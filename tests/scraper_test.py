@@ -29,6 +29,41 @@ def _plaid_options(*, transactions=True, accounts=True, dry_run=False):
     return options
 
 
+def test_scrape_stage_logs_original_failure_and_preserves_it(caplog):
+    original = RuntimeError("Sheets unavailable")
+    with pytest.raises(RuntimeError) as exc:
+        with scraper._scrape_stage("save_plaid_state_after_data_write"):
+            raise original
+    assert exc.value is original
+    assert "stage=save_plaid_state_after_data_write" in caplog.text
+    assert "Sheets unavailable" in caplog.text
+    assert caplog.records[0].exc_info is not None
+
+
+def test_unexpected_item_failure_logs_item_and_operation(mocker, caplog):
+    state = {"items": {"bad": {"status": "active", "access_token": "private-token"}}}
+    sheet = mocker.MagicMock()
+    sheet.worksheet_by_title.return_value.get_as_df.return_value = pd.DataFrame(
+        columns=scraper.config.GLOBAL.COLUMN_NAMES
+    )
+    mocker.patch.object(scraper, "_open_sheet", return_value=sheet)
+    mocker.patch.object(scraper.auth, "GetGoogleCredentials", return_value=object())
+    mocker.patch.object(
+        scraper.plaid_source, "SheetStateStore", return_value=_StateStore(state)
+    )
+    client = mocker.patch.object(scraper.plaid_source, "PlaidClient").return_value
+    original = RuntimeError("unexpected response shape")
+    client.sync.side_effect = original
+
+    with pytest.raises(RuntimeError) as exc:
+        scraper.scrape_plaid_and_push(_plaid_options())
+
+    assert exc.value is original
+    assert "stage=transactions_sync item_id='bad'" in caplog.text
+    assert "unexpected response shape" in caplog.text
+    assert "private-token" not in caplog.text
+
+
 def test_scraper(
     test_env: MonkeyPatch,
     test_creds: service_account.Credentials,
@@ -137,7 +172,9 @@ def test_durable_scrape_worker_claims_and_finishes_requested_job(mocker) -> None
     assert store.state["scrape_job"]["finished_at"]
 
 
-def test_plaid_accounts_only_does_not_consume_transaction_cursor(mocker) -> None:
+def test_plaid_accounts_only_does_not_consume_transaction_cursor(
+    mocker, caplog
+) -> None:
     state = {
         "items": {
             "item-1": {
@@ -166,17 +203,20 @@ def test_plaid_accounts_only_does_not_consume_transaction_cursor(mocker) -> None
     mocker.patch.object(scraper.plaid_source, "PlaidClient", return_value=client)
     update = mocker.patch.object(scraper.remote, "UpdateGoogleSheet")
 
-    scraper.scrape_plaid_and_push(_plaid_options(transactions=False, accounts=True))
+    with caplog.at_level("INFO", logger="scraper"):
+        scraper.scrape_plaid_and_push(_plaid_options(transactions=False, accounts=True))
 
     client.sync.assert_not_called()
     assert state["items"]["item-1"]["cursor"] == "old-cursor"
     assert state["items"]["item-1"]["imported_transaction_ids"] == ["plaid:old"]
     assert update.call_args.kwargs["mark_scrape_success"] is False
     assert update.call_args.args[1] is None
+    assert not caplog.records
 
 
 def test_plaid_partial_failure_commits_successful_cursor(
     mocker,
+    caplog,
 ) -> None:
     state = {
         "items": {
@@ -192,7 +232,9 @@ def test_plaid_partial_failure_commits_successful_cursor(
     client = mocker.MagicMock()
     client.sync.side_effect = [
         ([], [], [], "new"),
-        scraper.plaid_source.PlaidError("reauthentication_required", "reconnect"),
+        scraper.plaid_source.PlaidError(
+            "reauthentication_required", "reconnect", request_id="request-bad"
+        ),
     ]
     client.accounts.return_value = []
     mocker.patch.object(scraper, "_open_sheet", return_value=sheet)
@@ -209,6 +251,12 @@ def test_plaid_partial_failure_commits_successful_cursor(
     assert state["items"]["bad"]["cursor"] == "keep"
     assert state["items"]["bad"]["last_error"] == "reauthentication_required"
     assert update.call_args.kwargs["mark_scrape_success"] is False
+    assert "item_id='bad' operation=transactions_sync" in caplog.text
+    assert "request_id='request-bad'" in caplog.text
+    assert "failed_operations=1 transactions_written=True accounts_written=True" in (
+        caplog.text
+    )
+    assert "access_token" not in caplog.text
 
 
 def test_plaid_dry_run_does_not_write_failed_item_state(mocker) -> None:

@@ -4,6 +4,110 @@ import pytest
 import plaid_source
 
 
+@pytest.mark.parametrize(
+    "plaid_code,expected_code",
+    [
+        ("INSTITUTION_DOWN", "sync_failed"),
+        ("ITEM_LOGIN_REQUIRED", "reauthentication_required"),
+        ("NO_ACCOUNTS", "account_access_required"),
+    ],
+)
+def test_api_failure_logs_diagnostics_without_request_secrets(
+    mocker, monkeypatch, caplog, plaid_code, expected_code
+):
+    monkeypatch.setenv("PLAID_CLIENT_ID", "private-client")
+    monkeypatch.setenv("PLAID_SECRET", "private-secret")
+    response = mocker.Mock(ok=False, status_code=400)
+    response.json.return_value = {
+        "error_code": plaid_code,
+        "error_type": "ITEM_ERROR",
+        "request_id": "request-123",
+        "error_message": "Failed private-secret private-access private-cursor\nretry",
+        "unrelated_sensitive_field": "private-body",
+    }
+    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+
+    with pytest.raises(plaid_source.PlaidError) as exc:
+        plaid_source.PlaidClient()._post(
+            "/transactions/sync",
+            {"access_token": "private-access", "cursor": "private-cursor"},
+        )
+
+    assert exc.value.code == expected_code
+    assert exc.value.request_id == "request-123"
+    assert "endpoint=/transactions/sync" in caplog.text
+    assert "http_status=400" in caplog.text
+    assert plaid_code in caplog.text
+    assert "request-123" in caplog.text
+    assert "\\nretry" in caplog.text
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.parametrize("invalid_json", [False, True])
+def test_invalid_response_logs_endpoint_and_status(mocker, caplog, invalid_json):
+    response = mocker.Mock(ok=True, status_code=502)
+    if invalid_json:
+        response.json.side_effect = plaid_source.requests.exceptions.JSONDecodeError(
+            "invalid", "sensitive-body", 0
+        )
+    else:
+        response.json.return_value = ["sensitive-body"]
+    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+
+    with pytest.raises(plaid_source.PlaidError, match="invalid response"):
+        plaid_source.PlaidClient()._post("/accounts/get", {})
+
+    assert "endpoint=/accounts/get" in caplog.text
+    assert "http_status=502" in caplog.text
+    assert "sensitive-body" not in caplog.text
+
+
+def test_transport_failure_logs_exception_class_without_request_details(mocker, caplog):
+    mocker.patch.object(
+        plaid_source.requests,
+        "post",
+        side_effect=plaid_source.requests.Timeout("connect timed out private-access"),
+    )
+    with pytest.raises(plaid_source.PlaidError, match="request failed"):
+        plaid_source.PlaidClient()._post(
+            "/accounts/get", {"access_token": "private-access"}
+        )
+    assert "exception=Timeout" in caplog.text
+    assert "connect timed out" in caplog.text
+    assert "private-access" not in caplog.text
+
+
+def test_successful_plaid_request_is_quiet(mocker, caplog):
+    response = mocker.Mock(ok=True)
+    response.json.return_value = {"accounts": []}
+    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+    with caplog.at_level("INFO", logger="plaid_source"):
+        assert plaid_source.PlaidClient().accounts("private-access") == []
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("update_mode", [False, True])
+def test_link_update_restores_account_selection_without_reinitializing_products(
+    mocker, update_mode
+):
+    client = plaid_source.PlaidClient()
+    post = mocker.patch.object(client, "_post", return_value={"link_token": "link"})
+    client.create_link_token(
+        update_access_token="existing-token" if update_mode else None
+    )
+    body = post.call_args.args[1]
+    if update_mode:
+        assert body["access_token"] == "existing-token"
+        assert body["update"] == {"account_selection_enabled": True}
+        assert "products" not in body
+        assert "transactions" not in body
+    else:
+        assert body["products"] == ["transactions"]
+        assert body["transactions"] == {"days_requested": 90}
+        assert "access_token" not in body
+        assert "update" not in body
+
+
 class FakeWorksheet:
     def __init__(self):
         self.values = {}

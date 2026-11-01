@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -29,12 +30,24 @@ STATE_MAX_CHUNK_SIZE = 45_000
 STATE_MAX_CHUNKS = 200
 MAX_ITEMS = 10
 RESERVED_ITEMS = 1
+logger = logging.getLogger(__name__)
 
 
 class PlaidError(utils.ScraperError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, request_id: str = ""):
         super().__init__(message)
         self.code = code
+        self.request_id = request_id
+
+
+def _safe_error_message(message: object, payload: dict[str, Any]) -> str:
+    """Keep useful Plaid diagnostics without echoing request credentials."""
+    value = str(message)
+    for field in ("client_id", "secret", "access_token", "public_token", "cursor"):
+        secret = payload.get(field)
+        if isinstance(secret, str) and secret:
+            value = value.replace(secret, "[redacted]")
+    return value[:500]
 
 
 def is_configured() -> bool:
@@ -151,23 +164,63 @@ class PlaidClient:
         }
         try:
             response = requests.post(self.base_url + path, json=payload, timeout=45)
-            data = response.json()
         except requests.RequestException as exc:
+            logger.warning(
+                "Plaid request failed endpoint=%s exception=%s message=%r",
+                path,
+                type(exc).__name__,
+                _safe_error_message(exc, payload),
+            )
             raise PlaidError("sync_failed", "Plaid request failed") from exc
+        try:
+            data = response.json()
         except ValueError as exc:
+            logger.warning(
+                "Plaid invalid JSON endpoint=%s http_status=%s",
+                path,
+                response.status_code,
+            )
             raise PlaidError(
                 "sync_failed", "Plaid returned an invalid response"
             ) from exc
+        if not isinstance(data, dict):
+            logger.warning(
+                "Plaid invalid response shape endpoint=%s http_status=%s",
+                path,
+                response.status_code,
+            )
+            raise PlaidError("sync_failed", "Plaid returned an invalid response")
         if not response.ok:
             code = str(data.get("error_code", "sync_failed"))
+            request_id = str(data.get("request_id") or "")
+            message = _safe_error_message(
+                data.get("error_message", "Plaid request failed"), payload
+            )
+            logger.warning(
+                "Plaid API failure endpoint=%s http_status=%s error_code=%r "
+                "error_type=%r request_id=%r message=%r",
+                path,
+                response.status_code,
+                code[:100],
+                str(data.get("error_type", ""))[:100],
+                request_id[:100],
+                message,
+            )
+            if code == "NO_ACCOUNTS":
+                raise PlaidError(
+                    "account_access_required",
+                    "Plaid can no longer access this connection's accounts. "
+                    "Open Manage Plaid connections, reconnect, and select the "
+                    "original accounts to restore access.",
+                    request_id=request_id,
+                )
             if code in {"ITEM_LOGIN_REQUIRED", "ITEM_LOCKED", "ITEM_NOT_SUPPORTED"}:
                 raise PlaidError(
                     "reauthentication_required",
                     "A Plaid connection needs to be reauthenticated",
+                    request_id=request_id,
                 )
-            raise PlaidError(
-                "sync_failed", str(data.get("error_message", "Plaid request failed"))
-            )
+            raise PlaidError("sync_failed", message, request_id=request_id)
         return data
 
     def create_link_token(
@@ -176,16 +229,18 @@ class PlaidClient:
         body: dict[str, Any] = {
             "user": {"client_user_id": "mytransactions"},
             "client_name": "My Transactions",
-            "products": ["transactions"],
             "country_codes": ["US"],
             "language": "en",
-            "transactions": {"days_requested": 90},
         }
         redirect = os.getenv("PLAID_REDIRECT_URI", "")
         if redirect:
             body["redirect_uri"] = redirect
         if update_access_token:
             body["access_token"] = update_access_token
+            body["update"] = {"account_selection_enabled": True}
+        else:
+            body["products"] = ["transactions"]
+            body["transactions"] = {"days_requested": 90}
         return self._post("/link/token/create", body)
 
     def exchange_public_token(self, public_token: str) -> dict[str, Any]:

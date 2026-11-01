@@ -335,18 +335,27 @@ def _run_scrape_job(job_id: str) -> None:
                 _current_scrape_job.state = "succeeded"
                 _current_scrape_job.last_successful_at = completed_at
     except plaid_source.PlaidError as exc:
+        logging.getLogger(__name__).warning(
+            "Scrape worker failed job_id=%s error_code=%s", job_id, exc.code
+        )
         with _job_state_lock:
             if _current_scrape_job is not None and _current_scrape_job.job_id == job_id:
                 _current_scrape_job.state = "failed"
                 _current_scrape_job.error_code = exc.code
                 _current_scrape_job.error = str(exc)
     except empower.PersonalCapitalCloudflareChallengeException as exc:
+        logging.getLogger(__name__).warning(
+            "Scrape worker blocked by Empower challenge job_id=%s", job_id
+        )
         with _job_state_lock:
             if _current_scrape_job is not None and _current_scrape_job.job_id == job_id:
                 _current_scrape_job.state = "failed"
                 _current_scrape_job.error_code = "empower_cloudflare_challenge"
                 _current_scrape_job.error = str(exc)
     except Exception as exc:  # pragma: no cover - defensive guard
+        logging.getLogger(__name__).exception(
+            "Scrape worker failed unexpectedly job_id=%s", job_id
+        )
         with _job_state_lock:
             if _current_scrape_job is not None and _current_scrape_job.job_id == job_id:
                 _current_scrape_job.state = "failed"
@@ -439,6 +448,7 @@ def scrape() -> tuple[Response, int]:
             _terminalize_stale_scrape_job(durable_job)
             durable_job = _load_durable_scrape_job()
     except plaid_source.PlaidError as exc:
+        logging.getLogger(__name__).exception("Could not load scrape job state")
         return jsonify({"error": str(exc), "error_code": exc.code}), 503
     if durable_job is not None and durable_job.state in {"queued", "running"}:
         payload = durable_job.to_dict()
@@ -483,6 +493,9 @@ def scrape() -> tuple[Response, int]:
     try:
         fly_machine.start_scraper_machine()
     except fly_machine.FlyMachineError as exc:
+        logging.getLogger(__name__).exception(
+            "Could not start scraper machine job_id=%s", job.job_id
+        )
         job.state = "failed"
         job.finished_at = _utc_now()
         job.error_code = "scrape_worker_unavailable"
@@ -579,6 +592,8 @@ def _connection_rows(state: dict[str, Any]) -> list[dict[str, object]]:
                 "created_at": str(item.get("created_at", "")),
                 "can_remove": item.get("status") != "merging",
                 "can_delete_rows": bool(item.get("imported_transaction_ids")),
+                "last_error": str(item.get("last_error") or ""),
+                "can_reconnect": item.get("status") == "active",
             }
         )
     return rows
@@ -698,6 +713,10 @@ color:#0e7a62}.danger{color:#a12626}button{border:0;border-radius:9px;
 padding:10px 13px;font:inherit;font-weight:700;cursor:pointer;background:#fbe9e9;
 color:#8f1d1d}.option{display:block;font-size:14px;margin:14px 0}
 </style><main><h1>Manage Plaid connections</h1>
+{% if link_in_progress %}<section class="card"><p>A connection flow is already open.
+Finish it, or cancel it before starting another.</p>
+<button onclick="cancelLink()">Cancel unfinished connection</button>
+</section>{% endif %}
 <p class="muted">Disconnecting revokes Plaid access and frees an Item slot.
 Existing Sheet transactions are retained unless you explicitly choose to remove
 imported Plaid rows.</p>
@@ -709,6 +728,13 @@ adds only a missing matching payment. Existing rows remain unchanged.</p>
 </section>{% endif %}{% for connection in connections %}<section class="card">
 <div class="status">{{ connection.status }}</div><ul class="accounts">
 {% for account in connection.accounts %}<li>{{ account }}</li>{% endfor %}</ul>
+{% if connection.last_error %}<p class="danger">
+{% if connection.last_error == 'account_access_required' %}
+Plaid cannot access the linked accounts. Reconnect and select the original accounts.
+{% else %}Last sync failed ({{ connection.last_error }}). Reconnect to restore access.
+{% endif %}</p>{% endif %}
+{% if connection.can_reconnect %}<p><a href="{{ url_for('plaid_reauth',
+item_id=connection.id, token=auth_token) }}">Reconnect account access</a></p>{% endif %}
 {% if connection.can_remove %}<label class="option"><input type="checkbox"
 id="delete-{{ connection.id }}"
 {% if not connection.can_delete_rows %}disabled{% endif %}>
@@ -721,6 +747,9 @@ Item slot</button>
 {% else %}<p class="danger">This Item is merging and cannot be removed yet.</p>
 {% endif %}</section>{% endfor %}
 <p id="result" class="muted"></p><script>
+async function cancelLink(){const r=await fetch('/plaid/link/cancel',
+{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({flow_id:{{ flow_id|tojson }}})});if(r.ok)location.reload();}
 async function removeConnection(id){const removeRows=
 document.getElementById('delete-'+id).checked;const detail=removeRows?
 ' Imported Plaid rows for these accounts will also be removed.':
@@ -738,6 +767,9 @@ document.getElementById('result').textContent=p.message||p.error||
 'Could not backfill.';}
 </script></main>""",
             connections=_connection_rows(state),
+            auth_token=_request_token(),
+            link_in_progress=bool(session.get("plaid_link_in_progress")),
+            flow_id=session.get("plaid_link_flow_id", ""),
         )
     )
 
@@ -940,6 +972,11 @@ def plaid_connect() -> Response | tuple[Response, int]:
     """Create a one-time Link session outside the Apps Script iframe."""
     if not is_authorized_token(_request_token()):
         return _forbidden()
+    if session.get("plaid_link_in_progress"):
+        return (
+            jsonify({"error": "Finish or cancel the open Plaid connection first."}),
+            409,
+        )
     unavailable = _require_plaid_configured()
     if unavailable:
         return unavailable
@@ -967,6 +1004,9 @@ def plaid_connect() -> Response | tuple[Response, int]:
     except plaid_source.PlaidError as exc:
         return jsonify({"error": str(exc), "error_code": exc.code}), 400
     session["plaid_link_authorized"] = True
+    session["plaid_link_in_progress"] = True
+    session["plaid_link_flow_id"] = uuid4().hex
+    session.pop("plaid_reauth_item_id", None)
     session["plaid_link_token"] = link["link_token"]
     return Response(
         render_template_string(
@@ -979,7 +1019,7 @@ async function exchange(public_token) {
   status.textContent = 'Saving connection and preparing review…';
   const response = await fetch('/plaid/exchange', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({public_token})
+    body: JSON.stringify({public_token, flow_id:{{ flow_id|tojson }}})
   });
   const result = await response.json();
   status.textContent = response.ok ? 'Connected. Review then approve below.' :
@@ -993,18 +1033,24 @@ async function exchange(public_token) {
 }
 const handler = Plaid.create({token: {{ token|tojson }},
   receivedRedirectUri: {{ redirect_uri|tojson }}, onSuccess: exchange,
-  onExit: err => { if (err) status.textContent = 'Link was not completed.'; }});
+  onExit: async err => {
+    await fetch('/plaid/link/cancel', {method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({flow_id:{{ flow_id|tojson }}})});
+    status.textContent = err ? 'Link was not completed.' : 'Link cancelled.';
+  }});
 document.getElementById('connect').onclick = () => handler.open();
 </script>""",
             token=link["link_token"],
             redirect_uri="",
+            flow_id=session["plaid_link_flow_id"],
         )
     )
 
 
 @app.post("/plaid/exchange")
 def plaid_exchange() -> Response | tuple[Response, int]:
-    if not session.get("plaid_link_authorized"):
+    if not session.get("plaid_link_authorized") or not _matches_plaid_link_flow():
         return _forbidden()
     public_token = str((request.get_json(silent=True) or {}).get("public_token", ""))
     if not public_token:
@@ -1068,6 +1114,9 @@ def plaid_exchange() -> Response | tuple[Response, int]:
     state.setdefault("items", {})[item_id] = item
     store.save(state)
     session["plaid_pending_item_id"] = item_id
+    session.pop("plaid_link_in_progress", None)
+    session.pop("plaid_link_flow_id", None)
+    session.pop("plaid_link_token", None)
     return jsonify(
         {
             "item_id": item_id,
@@ -1311,6 +1360,11 @@ def plaid_selection(item_id: str) -> Response | tuple[Response, int]:
 def plaid_reauth(item_id: str) -> Response | tuple[Response, int]:
     if not is_authorized_token(_request_token()):
         return _forbidden()
+    if session.get("plaid_link_in_progress"):
+        return (
+            jsonify({"error": "Finish or cancel the open Plaid connection first."}),
+            409,
+        )
     unavailable = _require_plaid_configured()
     if unavailable:
         return unavailable
@@ -1318,38 +1372,102 @@ def plaid_reauth(item_id: str) -> Response | tuple[Response, int]:
     item = state.get("items", {}).get(item_id)
     if not item:
         return jsonify({"error": "Plaid Item not found"}), 404
-    link = plaid_source.PlaidClient().create_link_token(
-        update_access_token=str(item["access_token"])
-    )
+    if item.get("status") != "active":
+        return jsonify({"error": "Review and approve this connection first."}), 409
+    try:
+        link = plaid_source.PlaidClient().create_link_token(
+            update_access_token=str(item["access_token"])
+        )
+    except plaid_source.PlaidError as exc:
+        return jsonify({"error": str(exc), "error_code": exc.code}), 502
     session["plaid_reauth_item_id"] = item_id
+    session["plaid_link_in_progress"] = True
+    session["plaid_link_flow_id"] = uuid4().hex
+    session["plaid_link_token"] = link["link_token"]
+    session.pop("plaid_link_authorized", None)
     return Response(
         render_template_string(
             """<script src="//cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
 <p>Reauthenticating account…</p><script>
 Plaid.create({token: {{ token|tojson }}, onSuccess: async () => {
-  const response = await fetch('/plaid/reauth/complete', {method: 'POST'});
-  document.body.innerText = (await response.json()).message || 'Updated.';
+  const response = await fetch('/plaid/reauth/complete', {method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({flow_id:{{ flow_id|tojson }}})});
+  const result = await response.json();
+  document.body.innerText = result.message || result.error || 'Could not reconnect.';
+}, onExit: async err => {
+  await fetch('/plaid/link/cancel', {method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({flow_id:{{ flow_id|tojson }}})});
+  document.body.innerText = 'Return to Manage Plaid connections to reconnect.';
 }}).open();</script>""",
             token=link["link_token"],
+            flow_id=session["plaid_link_flow_id"],
         )
     )
 
 
 @app.post("/plaid/reauth/complete")
 def plaid_reauth_complete() -> Response | tuple[Response, int]:
-    item_id = session.pop("plaid_reauth_item_id", "")
-    if not item_id:
+    item_id = session.get("plaid_reauth_item_id", "")
+    if not item_id or not _matches_plaid_link_flow():
         return _forbidden()
     store = plaid_source.SheetStateStore(_open_plaid_sheet())
     state = store.load()
     item = state.get("items", {}).get(item_id)
     if not item:
         return jsonify({"error": "Plaid Item not found"}), 404
+    if item.get("status") != "active":
+        return jsonify({"error": "Review and approve this connection first."}), 409
+    try:
+        accounts = plaid_source.PlaidClient().accounts(str(item["access_token"]))
+    except plaid_source.PlaidError as exc:
+        return jsonify({"error": str(exc), "error_code": exc.code}), 502
+    available = {str(account["account_id"]) for account in accounts}
+    selected = set(item.get("selected_account_ids", []))
+    if not available or not selected or not selected.issubset(available):
+        return (
+            jsonify(
+                {
+                    "error": "The original linked accounts are not available yet. "
+                    "Return to Manage Plaid connections and reconnect, selecting the "
+                    "original accounts. If their identifiers changed, review "
+                    "the account mapping before resuming sync.",
+                    "error_code": "account_access_required",
+                }
+            ),
+            409,
+        )
     item["status"] = "active"
     item["last_error"] = ""
     state["items"][item_id] = item
     store.save(state)
-    return jsonify({"message": "Plaid connection reauthenticated."})
+    session.pop("plaid_reauth_item_id", None)
+    session.pop("plaid_link_token", None)
+    session.pop("plaid_link_in_progress", None)
+    session.pop("plaid_link_flow_id", None)
+    return jsonify({"message": "Plaid account access restored. Run the scraper again."})
+
+
+def _matches_plaid_link_flow() -> bool:
+    flow_id = session.get("plaid_link_flow_id")
+    body = request.get_json(silent=True)
+    return bool(flow_id and isinstance(body, dict) and body.get("flow_id") == flow_id)
+
+
+@app.post("/plaid/link/cancel")
+def plaid_link_cancel() -> Response | tuple[Response, int]:
+    if not _matches_plaid_link_flow():
+        return _forbidden()
+    for key in (
+        "plaid_link_in_progress",
+        "plaid_link_token",
+        "plaid_reauth_item_id",
+        "plaid_link_authorized",
+        "plaid_link_flow_id",
+    ):
+        session.pop(key, None)
+    return jsonify({"message": "Plaid connection flow cancelled."})
 
 
 @app.post("/plaid/approve/<item_id>")
@@ -1481,15 +1599,27 @@ def plaid_oauth_redirect() -> Response:
             """<script src="//cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
 <p>Resuming bank authentication…</p><script>
 async function exchange(public_token) {
-  const response = await fetch('/plaid/exchange', {
+  const response = await fetch({{ completion_path|tojson }}, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({public_token})
+    body: JSON.stringify({public_token, flow_id:{{ flow_id|tojson }}})
   });
-  document.body.innerText = (await response.json()).message || 'Connected.';
+  const result = await response.json();
+  document.body.innerText = result.message || result.error || 'Could not reconnect.';
 }
 Plaid.create({token: {{ token|tojson }}, receivedRedirectUri: window.location.href,
-  onSuccess: exchange}).open();
+  onSuccess: exchange, onExit: async () => {
+    await fetch('/plaid/link/cancel', {method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({flow_id:{{ flow_id|tojson }}})});
+    document.body.innerText = 'Return to Manage Plaid connections to reconnect.';
+  }}).open();
 </script>""",
             token=token,
+            flow_id=session.get("plaid_link_flow_id", ""),
+            completion_path=(
+                "/plaid/reauth/complete"
+                if session.get("plaid_reauth_item_id")
+                else "/plaid/exchange"
+            ),
         )
     )

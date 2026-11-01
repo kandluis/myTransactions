@@ -328,6 +328,152 @@ def test_plaid_connections_lists_and_removes_an_item(client, monkeypatch) -> Non
     assert store.state["items"] == {}
 
 
+@pytest.fixture
+def reconnect_setup(client, monkeypatch, mocker):
+    state = _pending_approval_state("active")
+    state["items"]["item"].update(
+        last_error="account_access_required",
+        cursor="existing-cursor",
+        imported_transaction_ids=["plaid:existing"],
+    )
+    store = _ApprovalStore(state)
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: object())
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+    monkeypatch.setattr(plaid_source, "is_configured", lambda: True)
+    api = mocker.patch.object(plaid_source, "PlaidClient").return_value
+    api.create_link_token.return_value = {"link_token": "repair-link"}
+    api.accounts.return_value = [{"account_id": "account"}]
+    with client.session_transaction() as session:
+        session["plaid_link_flow_id"] = "test-flow"
+    return store, api
+
+
+def test_reconnect_is_available_and_preserves_oauth_session(client, reconnect_setup):
+    store, api = reconnect_setup
+    page = client.get("/plaid/connections?token=test-token")
+    assert b"Plaid cannot access the linked accounts" in page.data
+    assert b"/plaid/reauth/item?token=test-token" in page.data
+
+    with client.session_transaction() as session:
+        session["plaid_link_authorized"] = True
+    response = client.get("/plaid/reauth/item?token=test-token")
+    assert response.status_code == 200
+    api.create_link_token.assert_called_once_with(update_access_token="access-token")
+    with client.session_transaction() as session:
+        assert session["plaid_link_token"] == "repair-link"
+        assert session["plaid_reauth_item_id"] == "item"
+        assert "plaid_link_authorized" not in session
+    redirected = client.get("/plaid/oauth/redirect?oauth_state_id=bank-state")
+    assert b'fetch("/plaid/reauth/complete"' in redirected.data
+    assert b"repair-link" in redirected.data
+    assert store.saves == 0
+
+
+def test_initial_oauth_still_completes_via_exchange(client):
+    with client.session_transaction() as session:
+        session["plaid_link_token"] = "initial-link"
+        session["plaid_link_authorized"] = True
+    response = client.get("/plaid/oauth/redirect?oauth_state_id=bank-state")
+    assert b'fetch("/plaid/exchange"' in response.data
+
+
+def test_only_one_link_flow_can_run_and_stale_callbacks_are_rejected(
+    client, reconnect_setup
+):
+    store, api = reconnect_setup
+    store.state["items"]["other"] = dict(store.state["items"]["item"])
+    assert client.get("/plaid/reauth/item?token=test-token").status_code == 200
+    with client.session_transaction() as session:
+        first_flow = session["plaid_link_flow_id"]
+    assert client.get("/plaid/reauth/other?token=test-token").status_code == 409
+    assert client.get("/plaid/connect?token=test-token").status_code == 409
+    assert (
+        client.post("/plaid/link/cancel", json={"flow_id": first_flow}).status_code
+        == 200
+    )
+    assert client.get("/plaid/reauth/other?token=test-token").status_code == 200
+    assert (
+        client.post("/plaid/reauth/complete", json={"flow_id": first_flow}).status_code
+        == 403
+    )
+    assert (
+        client.post("/plaid/link/cancel", json={"flow_id": first_flow}).status_code
+        == 403
+    )
+    with client.session_transaction() as session:
+        assert session["plaid_reauth_item_id"] == "other"
+    assert store.saves == 0
+    api.accounts.assert_not_called()
+
+
+@pytest.mark.parametrize("available", [[], [{"account_id": "replacement-id"}]])
+def test_reconnect_does_not_clear_error_without_original_accounts(
+    client, reconnect_setup, available
+):
+    store, api = reconnect_setup
+    api.accounts.return_value = available
+    with client.session_transaction() as session:
+        session["plaid_reauth_item_id"] = "item"
+    response = client.post("/plaid/reauth/complete", json={"flow_id": "test-flow"})
+    assert response.status_code == 409
+    assert response.get_json()["error_code"] == "account_access_required"
+    assert store.state["items"]["item"]["last_error"] == "account_access_required"
+    assert store.saves == 0
+    with client.session_transaction() as session:
+        assert session["plaid_reauth_item_id"] == "item"
+
+
+def test_reconnect_does_not_clear_error_when_plaid_still_rejects_access(
+    client, reconnect_setup
+):
+    store, api = reconnect_setup
+    api.accounts.side_effect = plaid_source.PlaidError(
+        "account_access_required", "Retry"
+    )
+    with client.session_transaction() as session:
+        session["plaid_reauth_item_id"] = "item"
+    response = client.post("/plaid/reauth/complete", json={"flow_id": "test-flow"})
+    assert response.status_code == 502
+    assert store.saves == 0
+    assert store.state["items"]["item"]["last_error"] == "account_access_required"
+
+
+def test_reconnect_verifies_access_without_changing_cursor_or_mappings(
+    client, reconnect_setup
+):
+    store, api = reconnect_setup
+    with client.session_transaction() as session:
+        session["plaid_reauth_item_id"] = "item"
+        session["plaid_link_token"] = "repair-link"
+    response = client.post("/plaid/reauth/complete", json={"flow_id": "test-flow"})
+    assert response.status_code == 200
+    item = store.state["items"]["item"]
+    assert item["last_error"] == ""
+    assert item["cursor"] == "existing-cursor"
+    assert item["selected_account_ids"] == ["account"]
+    assert item["account_mappings"] == {"account": "Amex"}
+    assert item["imported_transaction_ids"] == ["plaid:existing"]
+    assert store.saves == 1
+    api.sync.assert_not_called()
+    with client.session_transaction() as session:
+        assert "plaid_reauth_item_id" not in session
+        assert "plaid_link_token" not in session
+
+
+def test_reconnect_cannot_activate_an_unapproved_item(client, reconnect_setup):
+    store, api = reconnect_setup
+    store.state["items"]["item"]["status"] = "pending_review"
+    assert client.get("/plaid/reauth/item?token=test-token").status_code == 409
+    with client.session_transaction() as session:
+        session["plaid_reauth_item_id"] = "item"
+    assert (
+        client.post("/plaid/reauth/complete", json={"flow_id": "test-flow"}).status_code
+        == 409
+    )
+    assert store.saves == 0
+    api.accounts.assert_not_called()
+
+
 def test_plaid_removal_only_deletes_rows_owned_by_the_item(client, monkeypatch) -> None:
     state = _pending_approval_state("active")
     state["items"]["item"]["imported_transaction_ids"] = ["plaid:owned"]
@@ -806,6 +952,7 @@ def test_scrape_queues_durable_worker_and_returns_accepted(
 def test_scrape_reports_worker_dispatch_failure(
     client,
     monkeypatch: pytest.MonkeyPatch,
+    caplog,
 ) -> None:
     saved: list[report_server.ScrapeJob] = []
     monkeypatch.setattr(report_server, "_load_last_scrape_at", lambda: None)
@@ -821,6 +968,8 @@ def test_scrape_reports_worker_dispatch_failure(
     assert response.status_code == 503
     assert response.get_json()["error_code"] == "scrape_worker_unavailable"
     assert saved[-1].state == "failed"
+    assert f"Could not start scraper machine job_id={saved[-1].job_id}" in caplog.text
+    assert "Fly API unavailable" in caplog.text
 
 
 def test_scrape_rejects_active_durable_job(

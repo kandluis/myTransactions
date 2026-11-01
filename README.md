@@ -531,3 +531,29 @@ Keep `GOOGLE_SHEETS_CREDENTIALS` and `REPORT_TOKEN` unchanged. `Plaid State`
 is created as a hidden sheet and contains only encrypted state; do not copy its
 contents into logs or issue reports. Link one institution, review its initial
 90-day reconciliation, and approve it before it becomes part of daily sync.
+
+## Debugging scrape failures
+
+Read recent worker and web logs with `flyctl logs -a mint-scraper --no-tail`.
+For a Plaid failure, find `Plaid item failed` for the Item ID, operation, and
+`request_id`, then match that ID to `Plaid API failure` for the endpoint, HTTP
+status, original Plaid error code/type, and redacted message. The request ID is
+also useful when investigating through Plaid. Transport failures report their
+exception class and redacted reason; invalid responses report the endpoint and
+HTTP status without dumping the response body.
+
+`Plaid scrape incomplete` reports whether transactions and accounts were written
+before the run failed. `Scrape stage failed` includes a traceback and identifies
+state loading, transaction reading, data writing, or state/status persistence.
+In particular, `save_plaid_state_after_data_write` means the data write returned
+successfully but saving its cursors failed. Manual job and dispatch failures
+include `job_id`, which can be matched to `/scrape/status`. Successful Plaid
+requests and stages do not emit logs at INFO level.
+
+If Plaid reports `NO_ACCOUNTS` (`account_access_required` in scrape status), open
+**Manage Plaid connections** from Sheets and choose **Reconnect account access**
+for the affected connection. Select the original accounts when the bank asks
+which accounts to share. The app verifies that they are accessible before
+clearing the error. Then run the scraper again. Reconnecting keeps the existing
+cursor and account mappings; if the bank returns different account identifiers,
+the app leaves the error in place so the mappings can be reviewed.

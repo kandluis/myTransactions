@@ -29,6 +29,28 @@ DURABLE_STATUS_RETRY_DELAYS = (1, 2)
 
 
 @contextmanager
+def _scrape_stage(stage: str, *, item_id: str = ""):
+    """Add context to unexpected failures without logging successful stages."""
+    try:
+        yield
+    except Exception:
+        logger.exception("Scrape stage failed stage=%s item_id=%r", stage, item_id)
+        raise
+
+
+def _log_item_failure(
+    item_id: str, operation: str, error: plaid_source.PlaidError
+) -> None:
+    logger.warning(
+        "Plaid item failed item_id=%r operation=%s error_code=%s request_id=%r",
+        item_id,
+        operation,
+        error.code,
+        error.request_id,
+    )
+
+
+@contextmanager
 def acquire_scrape_lock(lock_path: Path = DEFAULT_SCRAPE_LOCK_FILE):
     """Acquire a non-blocking cross-process lock for the scraper."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,8 +142,10 @@ def _finish_durable_scrape_job(
                 raise
             delay = DURABLE_STATUS_RETRY_DELAYS[attempt]
             logger.warning(
-                "Could not persist durable manual scrape result (attempt %d/%d); "
+                "Could not persist durable manual scrape result job_id=%s "
+                "(attempt %d/%d); "
                 "retrying in %s seconds",
+                job_id,
                 attempt + 1,
                 DURABLE_STATUS_MAX_ATTEMPTS,
                 delay,
@@ -201,11 +225,26 @@ def _collect_item_accounts(
 
 
 def _raise_plaid_item_errors(
-    errors: list[plaid_source.PlaidError], has_successful_work: bool
+    errors: list[plaid_source.PlaidError],
+    has_successful_work: bool,
+    *,
+    active_items: int,
+    transactions_written: bool,
+    accounts_written: bool,
+    dry_run: bool,
 ) -> None:
     """Surface incomplete synchronization after successful data is committed."""
     if not errors:
         return
+    logger.warning(
+        "Plaid scrape incomplete active_items=%d failed_operations=%d "
+        "transactions_written=%s accounts_written=%s dry_run=%s",
+        active_items,
+        len(errors),
+        transactions_written,
+        accounts_written,
+        dry_run,
+    )
     if not has_successful_work:
         raise errors[0]
     failed_codes = ", ".join(sorted({error.code for error in errors}))
@@ -218,9 +257,10 @@ def _raise_plaid_item_errors(
 def scrape_plaid_and_push(options: utils.ScraperOptions) -> None:
     """Run the configured Plaid cursor sync without requiring Empower secrets."""
     with acquire_scrape_lock():
-        sheet = _open_sheet(auth.GetGoogleCredentials())
-        store = plaid_source.SheetStateStore(sheet)
-        state = store.load()
+        with _scrape_stage("load_plaid_state"):
+            sheet = _open_sheet(auth.GetGoogleCredentials())
+            store = plaid_source.SheetStateStore(sheet)
+            state = store.load()
         items = state.get("items", {})
         active = [
             (item_id, item)
@@ -234,11 +274,14 @@ def scrape_plaid_and_push(options: utils.ScraperOptions) -> None:
         client = plaid_source.PlaidClient()
         existing = pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES)
         if options.scrape_transactions:
-            tx_ws = sheet.worksheet_by_title(title=config.GLOBAL.RAW_TRANSACTIONS_TITLE)
-            existing = tx_ws.get_as_df(numerize=False)
-            existing = existing.reindex(
-                columns=config.GLOBAL.COLUMN_NAMES, fill_value=""
-            )
+            with _scrape_stage("read_transactions"):
+                tx_ws = sheet.worksheet_by_title(
+                    title=config.GLOBAL.RAW_TRANSACTIONS_TITLE
+                )
+                existing = tx_ws.get_as_df(numerize=False)
+                existing = existing.reindex(
+                    columns=config.GLOBAL.COLUMN_NAMES, fill_value=""
+                )
         all_added: list[pd.DataFrame] = []
         modified_ids: set[str] = set()
         removed_ids: set[str] = set()
@@ -250,18 +293,22 @@ def scrape_plaid_and_push(options: utils.ScraperOptions) -> None:
         for item_id, item in active:
             item_error: Optional[plaid_source.PlaidError] = None
             if options.scrape_transactions:
-                item_error = _sync_item_transactions(
-                    client, item, all_added, modified_ids, removed_ids
-                )
+                with _scrape_stage("transactions_sync", item_id=item_id):
+                    item_error = _sync_item_transactions(
+                        client, item, all_added, modified_ids, removed_ids
+                    )
                 if item_error is None:
                     successful_transactions = True
                 else:
+                    _log_item_failure(item_id, "transactions_sync", item_error)
                     item_errors.append(item_error)
             if options.scrape_accounts:
-                account_error = _collect_item_accounts(client, item, accounts)
+                with _scrape_stage("accounts", item_id=item_id):
+                    account_error = _collect_item_accounts(client, item, accounts)
                 if account_error is None:
                     successful_accounts = True
                 else:
+                    _log_item_failure(item_id, "accounts", account_error)
                     item_error = account_error
                     item_errors.append(account_error)
                     accounts_complete = False
@@ -281,20 +328,34 @@ def scrape_plaid_and_push(options: utils.ScraperOptions) -> None:
             successful_accounts and accounts_complete
         )
         if not options.dry_run and has_sheet_work:
-            remote.UpdateGoogleSheet(
-                sheet,
-                merged if successful_transactions else None,
-                (
-                    pd.DataFrame(accounts)
-                    if options.scrape_accounts and accounts_complete
-                    else None
-                ),
-                mark_scrape_success=(options.scrape_transactions and not item_errors),
-            )
-            store.save(state)
+            with _scrape_stage("write_sheet_data"):
+                remote.UpdateGoogleSheet(
+                    sheet,
+                    merged if successful_transactions else None,
+                    (
+                        pd.DataFrame(accounts)
+                        if options.scrape_accounts and accounts_complete
+                        else None
+                    ),
+                    mark_scrape_success=(
+                        options.scrape_transactions and not item_errors
+                    ),
+                )
+            with _scrape_stage("save_plaid_state_after_data_write"):
+                store.save(state)
         elif not options.dry_run and item_errors:
-            store.save(state)
-        _raise_plaid_item_errors(item_errors, has_successful_work)
+            with _scrape_stage("save_plaid_error_state"):
+                store.save(state)
+        _raise_plaid_item_errors(
+            item_errors,
+            has_successful_work,
+            active_items=len(active),
+            transactions_written=not options.dry_run and successful_transactions,
+            accounts_written=(
+                not options.dry_run and successful_accounts and accounts_complete
+            ),
+            dry_run=options.dry_run,
+        )
 
 
 def scrape_and_push(
@@ -372,16 +433,30 @@ def main(argv=None) -> None:
     try:
         _ = scrape_and_push(options, creds)
     except Exception as exc:
+        logger.error(
+            "Scrape failed job_id=%s source=%s transactions=%s accounts=%s "
+            "dry_run=%s error_code=%s",
+            durable_job_id or "scheduled-or-cli",
+            "plaid" if plaid_source.is_configured() else "empower",
+            options.scrape_transactions,
+            options.scrape_accounts,
+            options.dry_run,
+            exc.code if isinstance(exc, plaid_source.PlaidError) else "unexpected",
+            exc_info=not isinstance(exc, plaid_source.PlaidError),
+        )
         if durable_job_id:
             try:
                 _finish_durable_scrape_job(durable_job_id, error=exc)
             except Exception:
                 logger.exception(
-                    "Could not persist durable failure status after scrape error"
+                    "Could not persist durable failure status after scrape error "
+                    "job_id=%s",
+                    durable_job_id,
                 )
         raise
     if durable_job_id:
-        _finish_durable_scrape_job(durable_job_id)
+        with _scrape_stage("persist_success_status"):
+            _finish_durable_scrape_job(durable_job_id)
 
 
 if __name__ == "__main__":

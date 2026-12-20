@@ -455,7 +455,7 @@ def test_retrieve_accounts_txns(
                         "Date": "2023-12-09",
                         "Merchant": "Waterbar",
                         "Amount": -64.46,
-                        "Category": "Restaurants/Dining",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Platinum Card Belinda",
                         "ID": 13500164328,
                         "Description": "Waterbar",
@@ -482,7 +482,7 @@ def test_retrieve_accounts_txns(
                         "Date": "2023-12-10",
                         "Merchant": "Taj Campton Psan Francisco",
                         "Amount": -34.88,
-                        "Category": "Restaurants/Dining",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Platinum Card Belinda",
                         "ID": 13500164330,
                         "Description": "Gglpay Taj Campton Psan Francisco Ca",
@@ -653,7 +653,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2023-12-09",
                         "Merchant": "Waterbar",
                         "Amount": -64.46,
-                        "Category": "Restaurants/Dining",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Platinum Card Belinda",
                         "ID": 13500164328,
                         "Description": "Waterbar",
@@ -680,7 +680,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2023-12-10",
                         "Merchant": "Taj Campton Psan Francisco",
                         "Amount": -34.88,
-                        "Category": "Restaurants/Dining",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Platinum Card Belinda",
                         "ID": 13500164330,
                         "Description": "Gglpay Taj Campton Psan Francisco Ca",
@@ -930,3 +930,202 @@ def test_retrieve_transactions_no_cleanup(
     with config.context() as c:
         c.setattr(remote.config.GLOBAL, "CLEAN_UP_OLD_TXNS", False)
         remote.RetrieveTransactions(mockApi, mockSheet)
+
+
+def test_exact_merchant_normalization_avoids_substring_collisions(
+    config: MonkeyPatch,
+) -> None:
+    with config.context() as c:
+        c.setattr(
+            remote.config.GLOBAL,
+            "EXACT_MERCHANT_NORMALIZATION_MAP",
+            {"Oo": "Ox Lanzhou Handpulled", "Hgs": "Hgstoday"},
+        )
+        assert remote._NormalizeMerchant("Oo") == "Ox Lanzhou Handpulled"
+        assert remote._NormalizeMerchant("Hgs") == "Hgstoday"
+        assert remote._NormalizeMerchant("Google") == "Google"
+        assert remote._NormalizeMerchant("Food Mart") == "Food Mart"
+
+
+def test_clean_txns_ignores_integer_ids_against_string_dataframe(
+    config: MonkeyPatch,
+) -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-03-14",
+                "Merchant": "Madison Specs Nj",
+                "Amount": -1500.0,
+                "Category": "Other Expenses",
+                "Account": "Smartly",
+                "ID": "100011318281211",
+                "Description": "Madison Specs",
+            },
+            {
+                "Date": "2026-03-15",
+                "Merchant": "Costco",
+                "Amount": -100.0,
+                "Category": "Groceries",
+                "Account": "Smartly",
+                "ID": "999999999999999",
+                "Description": "Costco",
+            },
+        ]
+    )
+
+    with config.context() as c:
+        c.setattr(remote.config.GLOBAL, "IGNORED_TXNS", [100011318281211])
+        cleaned = remote._cleanTxns(txns)
+
+    assert list(cleaned["ID"]) == ["999999999999999"]
+
+
+def test_config_plaid_category_and_merchant_cleanup_rules() -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-10-26",
+                "Merchant": "Oo",
+                "Amount": -50.0,
+                "Category": "Generalmerchandise",
+                "Account": "Smartly",
+                "ID": "plaid:oo",
+                "Description": "Ox9 Lanzhou Handpulled",
+            },
+            {
+                "Date": "2026-10-26",
+                "Merchant": "Hgs",
+                "Amount": -220.0,
+                "Category": "Homeimprovement",
+                "Account": "Smartly",
+                "ID": "plaid:hgs",
+                "Description": "Sp Hgstoday Hgstoday",
+            },
+            {
+                "Date": "2026-08-20",
+                "Merchant": "Pamf Pa",
+                "Amount": -150.04,
+                "Category": "Medical",
+                "Account": "Smartly",
+                "ID": "plaid:pamf",
+                "Description": "Pamf Pa Online Bill Pa",
+            },
+            {
+                "Date": "2026-12-08",
+                "Merchant": "Tubetahoe",
+                "Amount": -52.13,
+                "Category": "Medical",
+                "Account": "Smartly",
+                "ID": "plaid:tube",
+                "Description": "Fsptube Tahoe South Lake Ta",
+            },
+            {
+                "Date": "2026-11-24",
+                "Merchant": "The Bunny Hive Mtv Thebunny",
+                "Amount": -296.10,
+                "Category": "Generalmerchandise",
+                "Account": "Smartly",
+                "ID": "plaid:bunny",
+                "Description": "The Bunny Hive Mtv Thebunnyhive",
+            },
+            {
+                "Date": "2026-11-16",
+                "Merchant": "Mint Mobile",
+                "Amount": -82.93,
+                "Category": "Transportation",
+                "Account": "Platinum Card Luis",
+                "ID": "plaid:mint",
+                "Description": "Mint Mobile",
+            },
+            {
+                "Date": "2026-06-16",
+                "Merchant": "El Camino Real",
+                "Amount": -60.96,
+                "Category": "Transportation",
+                "Account": "Smartly",
+                "ID": "emp:elcamino",
+                "Description": "El Camino Real",
+            },
+            {
+                "Date": "2026-11-10",
+                "Merchant": "Pedro Aguilar Narez Fr",
+                "Amount": -6.80,
+                "Category": "Transferout",
+                "Account": "Smartly",
+                "ID": "plaid:pedro",
+                "Description": "Pedro Aguilar Narez Fr",
+            },
+            {
+                "Date": "2026-11-10",
+                "Merchant": "Online Transfer To Startone Trust Account",
+                "Amount": -10000.0,
+                "Category": "Transferout",
+                "Account": "Chase Joint Checking",
+                "ID": "plaid:xfer",
+                "Description": "Online Transfer",
+            },
+            {
+                "Date": "2026-12-11",
+                "Merchant": "Healthequity Inchealthequi Dec",
+                "Amount": 3500.0,
+                "Category": "Healthcare",
+                "Account": "Starone Savings",
+                "ID": "plaid:hsa",
+                "Description": "Healthequity",
+            },
+            {
+                "Date": "2026-10-01",
+                "Merchant": "Pending Payment",
+                "Amount": 38.55,
+                "Category": "Loanpayments",
+                "Account": "Card",
+                "ID": "plaid:loanpay",
+                "Description": "Pending Payment",
+            },
+            {
+                "Date": "2026-12-01",
+                "Merchant": "Random Bistro",
+                "Amount": -45.0,
+                "Category": "Foodanddrink",
+                "Account": "Smartly",
+                "ID": "plaid:food",
+                "Description": "Random Bistro",
+            },
+        ]
+    )
+
+    cleaned = remote._cleanTxns(remote.ApplyCategoryRules(txns))
+
+    assert list(cleaned["ID"]) == [
+        "plaid:oo",
+        "plaid:hgs",
+        "plaid:pamf",
+        "plaid:tube",
+        "plaid:bunny",
+        "plaid:mint",
+        "emp:elcamino",
+        "plaid:pedro",
+        "plaid:food",
+    ]
+    assert list(cleaned["Merchant"]) == [
+        "Ox Lanzhou Handpulled",
+        "Hgstoday",
+        "Palo Alto Medical Foundation",
+        "Tubetahoe",
+        "The Bunny Hive",
+        "Mint Mobile",
+        "El Camino Real",
+        "Pedro Aguilar",
+        "Random Bistro",
+    ]
+    assert list(cleaned["Category"]) == [
+        "Food/Dining Restaurants",
+        "Meal Delivery",
+        "Healthcare",
+        "Entertainment",
+        "Education",
+        "Utilities",
+        "Healthcare",
+        "Groceries",
+        "Food/Dining Restaurants",
+    ]

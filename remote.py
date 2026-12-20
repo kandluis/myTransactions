@@ -31,6 +31,15 @@ def _trim(merchant: str) -> str:
     return " ".join("".join(trimmed).replace("xx", "").split()).title()
 
 
+def _exact_merchant_alias(normalized: str) -> str:
+    """Applies exact-match merchant aliases without substring collisions."""
+    exact_aliases = getattr(config.GLOBAL, "EXACT_MERCHANT_NORMALIZATION_MAP", {})
+    if not exact_aliases:
+        return normalized
+    alias_lookup = {k.lower(): v for k, v in exact_aliases.items()}
+    return alias_lookup.get(normalized.lower(), normalized)
+
+
 def _normalize(merchant: str) -> str:
     """Normalizes a merchant string by applying a series of cleaning rules."""
     merchant = merchant.lower()
@@ -45,7 +54,7 @@ def _normalize(merchant: str) -> str:
             merchant = merchant[: len(merchant) - len(suffix)]
     for src, dst in config.GLOBAL.MERCHANT_NORMALIZATION_PAIRS:
         merchant = merchant.replace(src.lower(), dst.lower())
-    normalized = _trim(merchant)
+    normalized = _exact_merchant_alias(_trim(merchant))
     for simpleName in config.GLOBAL.MERCHANT_NORMALIZATION:
         if simpleName.lower() in normalized.lower():
             return simpleName
@@ -128,7 +137,8 @@ def _cleanTxns(txns: pd.DataFrame) -> pd.DataFrame:
             for prefix in getattr(config.GLOBAL, "IGNORED_MERCHANT_PREFIXES", [])
         )
     )
-    ignored_txn = cleaned["ID"].isin(config.GLOBAL.IGNORED_TXNS)
+    ignored_txn_ids = {str(txn_id) for txn_id in config.GLOBAL.IGNORED_TXNS}
+    ignored_txn = cleaned["ID"].astype(str).isin(ignored_txn_ids)
     ignored_account = cleaned["Account"].isin(
         [_Normalize(account) for account in config.GLOBAL.SKIPPED_ACCOUNTS]
     )

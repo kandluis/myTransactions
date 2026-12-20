@@ -24,6 +24,7 @@ class Config:
     PC_MIGRATION_DATE: str
     IGNORED_TXNS: List[str | int]
     MERCHANT_NORMALIZATION: List[str]
+    EXACT_MERCHANT_NORMALIZATION_MAP: Dict[str, str]
     ACCOUNT_NAME_TO_TYPE_MAP: List[Tuple[str, str]]
     MERCHANT_NORMALIZATION_PAIRS: List[Tuple[str, str]]
     STARTS_WITH_REMOVAL: List[str]

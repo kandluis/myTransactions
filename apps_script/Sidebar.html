@@ -524,7 +524,11 @@
             if (openUrlSafely(url, label)) {
               setPhase('Opened', 'ok');
               setStatus('Opened ' + label + ' in a new tab.', 'ok');
-              setStatusActions([createActionLink('Reopen ' + label, url)]);
+              setStatusActions([
+                createActionButton('Reopen ' + label, function() {
+                  openLaunchTarget(targetPath, label);
+                })
+              ]);
             }
           })
           .withFailureHandler(function(err) {
@@ -543,7 +547,9 @@
             if (openUrlSafely(url, 'Plaid Link')) {
               setPhase('Waiting', 'muted');
               setStatus('Complete Plaid Link in the new tab, then return here.', 'muted');
-              setStatusActions([createActionLink('Open Plaid Link again', url)]);
+              setStatusActions([
+                createActionButton('Open Plaid Link again', connectPlaid)
+              ]);
             }
           })
           .withFailureHandler(function(err) {
@@ -563,7 +569,9 @@
             if (openUrlSafely(url, 'Plaid Connections')) {
               setPhase('Opened', 'ok');
               setStatus('Opened Plaid connection manager in a new tab.', 'ok');
-              setStatusActions([createActionLink('Open Plaid Connections', url)]);
+              setStatusActions([
+                createActionButton('Open Plaid Connections', managePlaid)
+              ]);
             }
           })
           .withFailureHandler(function(err) {

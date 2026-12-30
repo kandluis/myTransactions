@@ -26,9 +26,11 @@ RUN addgroup --system appuser \
 # Copy remaining application files
 COPY --chown=appuser:appuser . ./
 
-RUN chmod +x /app/serve.sh
+RUN chmod +x /app/entrypoint.sh /app/serve.sh
 
-USER appuser
+# Fix ownership on mounted /data volumes (which may be root-owned from prior deploys)
+# and drop privileges to non-root appuser before execing the process command.
+ENTRYPOINT ["/app/entrypoint.sh"]
 
-# Set the entrypoint to run your script
+# Set the entrypoint command to run your script
 CMD ["python", "scraper.py", "--types=all"]

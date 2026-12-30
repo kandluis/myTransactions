@@ -135,7 +135,7 @@ def load_transactions_from_csv(input_path: Path) -> pd.DataFrame:
 def load_transactions_from_sheets() -> pd.DataFrame:
     """Load transactions from the configured Google Sheet."""
     client = pygsheets.authorize(custom_credentials=auth.GetGoogleCredentials())
-    sheet = client.open(config.GLOBAL.WORKSHEET_TITLE)
+    sheet = auth.open_spreadsheet(client)
     worksheet = sheet.worksheet_by_title(title=config.GLOBAL.RAW_TRANSACTIONS_TITLE)
     return _normalize_transaction_columns(worksheet.get_as_df(numerize=False))
 

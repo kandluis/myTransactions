@@ -606,3 +606,40 @@ def test_load_transactions_from_sheets_uses_google_credentials_only(
     df = generate_spend_charts.load_transactions_from_sheets()
     assert called == ["google"]
     assert len(df) == 3
+
+
+def test_load_transactions_from_sheets_uses_spreadsheet_id_when_set(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPREADSHEET_ID", "sheet-key-456")
+    opened: list[tuple[str, str]] = []
+
+    class FakeWorksheet:
+        def get_as_df(self, numerize: bool = False) -> pd.DataFrame:
+            return _sample_txns()
+
+    class FakeSheet:
+        def worksheet_by_title(self, title: str) -> FakeWorksheet:
+            return FakeWorksheet()
+
+    class FakeClient:
+        def open_by_key(self, key: str) -> FakeSheet:
+            opened.append(("key", key))
+            return FakeSheet()
+
+        def open(self, title: str) -> FakeSheet:
+            opened.append(("title", title))
+            return FakeSheet()
+
+    monkeypatch.setattr(
+        generate_spend_charts.auth, "GetGoogleCredentials", lambda: "creds"
+    )
+    monkeypatch.setattr(
+        generate_spend_charts.pygsheets,
+        "authorize",
+        lambda custom_credentials: FakeClient(),
+    )
+
+    df = generate_spend_charts.load_transactions_from_sheets()
+    assert opened == [("key", "sheet-key-456")]
+    assert len(df) == 3

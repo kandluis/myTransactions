@@ -400,3 +400,30 @@ def test_generate_report_files_passes_accounts_and_writes_atomically(
     assert outlier_path.exists()
     assert not list(tmp_path.glob("*.tmp"))
     assert "$2,200.00" in report_path.read_text()
+
+
+def test_open_configured_spreadsheet_uses_spreadsheet_id_when_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPREADSHEET_ID", "sheet-key-123")
+    opened: list[tuple[str, str]] = []
+    fake_sheet = MagicMock()
+
+    class FakeClient:
+        def open_by_key(self, key: str):
+            opened.append(("key", key))
+            return fake_sheet
+
+        def open(self, title: str):
+            opened.append(("title", title))
+            return fake_sheet
+
+    monkeypatch.setattr(report_publisher.auth, "GetGoogleCredentials", lambda: "creds")
+    monkeypatch.setattr(
+        report_publisher.pygsheets,
+        "authorize",
+        lambda custom_credentials: FakeClient(),
+    )
+
+    assert report_publisher.open_configured_spreadsheet() is fake_sheet
+    assert opened == [("key", "sheet-key-123")]

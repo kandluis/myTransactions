@@ -82,7 +82,7 @@ def build_report_urls(base_url: str, token: str) -> tuple[str, str]:
 def open_configured_spreadsheet() -> pygsheets.Spreadsheet:
     """Open the configured Google Sheet using the repo's auth helper."""
     client = pygsheets.authorize(custom_credentials=auth.GetGoogleCredentials())
-    return client.open(config.GLOBAL.WORKSHEET_TITLE)
+    return auth.open_spreadsheet(client)
 
 
 def load_transactions_from_sheet(sheet: pygsheets.Spreadsheet) -> pd.DataFrame:

@@ -3,172 +3,865 @@
   <head>
     <base target="_top">
     <style>
+      :root {
+        --ink: #111827;
+        --muted: #6b7280;
+        --line: #e5e7eb;
+        --card: #ffffff;
+        --bg: #f8fafc;
+        --accent: #0e7a62;
+        --accent-soft: #e9f7f2;
+        --ok: #065f46;
+        --warn: #92400e;
+        --warn-bg: #fffbeb;
+        --err: #991b1b;
+        --err-bg: #fef2f2;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
       body {
-        font-family: Arial, sans-serif;
-        margin: 12px;
-        color: #111827;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+        margin: 0;
+        padding: 12px;
+        background: var(--bg);
+        color: var(--ink);
+        font-size: 13px;
+        line-height: 1.45;
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 12px;
+        margin-bottom: 10px;
+      }
+
+      .card-title {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 0 0 8px 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 4px 0;
+        font-size: 12px;
+      }
+
+      .meta-label {
+        color: var(--muted);
+      }
+
+      .meta-value {
+        font-weight: 600;
+        text-align: right;
+      }
+
+      .pill {
+        display: inline-block;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .pill-fresh {
+        background: var(--accent-soft);
+        color: var(--ok);
+      }
+
+      .pill-stale {
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .pill-err {
+        background: var(--err-bg);
+        color: var(--err);
+      }
+
+      .stack {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
       }
 
       .row {
         display: flex;
-        gap: 8px;
-        margin-bottom: 12px;
+        gap: 7px;
       }
 
-      button {
+      button,
+      .link-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: 100%;
         border: 1px solid #d1d5db;
-        background: #f9fafb;
-        border-radius: 6px;
+        background: #ffffff;
+        color: var(--ink);
+        border-radius: 7px;
         padding: 8px 10px;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
         cursor: pointer;
+        text-decoration: none;
+        text-align: center;
+      }
+
+      button:hover:not(:disabled),
+      .link-btn:hover {
+        background: #f3f4f6;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
       }
 
       button.primary {
         background: #111827;
-        color: white;
+        color: #ffffff;
         border-color: #111827;
       }
 
-      .status {
-        font-size: 13px;
-        line-height: 1.4;
+      button.primary:hover:not(:disabled) {
+        background: #1f2937;
+      }
+
+      button.accent {
+        background: var(--accent);
+        color: #ffffff;
+        border-color: var(--accent);
+      }
+
+      button.accent:hover:not(:disabled) {
+        background: #0b634f;
+      }
+
+      button.subtle {
+        width: auto;
+        padding: 3px 8px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+
+      button.highlight {
+        border-color: #b45309;
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .status-box {
+        font-size: 12px;
+        line-height: 1.45;
         white-space: pre-wrap;
+        word-break: break-word;
       }
 
       .muted {
-        color: #6b7280;
+        color: var(--muted);
       }
 
       .ok {
-        color: #065f46;
+        color: var(--ok);
+      }
+
+      .warn {
+        color: var(--warn);
       }
 
       .err {
-        color: #991b1b;
+        color: var(--err);
+      }
+
+      .notice {
+        margin-top: 8px;
+        padding: 8px;
+        border-radius: 7px;
+        font-size: 12px;
+        background: var(--warn-bg);
+        color: var(--warn);
+        border: 1px solid #fde68a;
+      }
+
+      .actions-slot {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 8px;
+      }
+
+      .hidden {
+        display: none;
       }
     </style>
   </head>
   <body>
-    <div class="row">
-      <button class="primary" onclick="runJob('generate')">Run report</button>
-      <button class="primary" onclick="runJob('scrape')">Run scrape</button>
-    </div>
-    <div class="row">
-      <button onclick="connectPlaid()">Connect Plaid account</button>
-      <button onclick="managePlaid()">Manage Plaid connections</button>
-    </div>
+    <section class="card">
+      <div class="card-title">
+        <span>Sheet Overview</span>
+        <button class="subtle" id="btn-refresh-sheet" onclick="loadSheetOverview()">Refresh</button>
+      </div>
+      <div id="overview-body" class="muted">Loading Sheet status…</div>
+      <div class="actions-slot">
+        <button id="btn-open-hub" onclick="openLaunchTarget('/', 'Web Dashboard Hub')">Open Web Hub</button>
+        <div class="row">
+          <button id="btn-open-report" onclick="openLaunchTarget('/reports/spend_profile.html', 'Spend Report')">Spend Report</button>
+          <button id="btn-open-outliers" onclick="openLaunchTarget('/reports/outliers.csv', 'Outliers CSV')">Outliers CSV</button>
+        </div>
+      </div>
+    </section>
 
-    <div id="status" class="status muted">Idle.</div>
+    <section class="card">
+      <div class="card-title">
+        <span>Jobs</span>
+        <span id="elapsed-label" class="muted"></span>
+      </div>
+      <div class="stack">
+        <button class="accent" id="btn-sync-and-report" onclick="runSyncAndReport()">Sync &amp; Refresh Report</button>
+        <div class="row">
+          <button class="primary" id="btn-scrape" onclick="runJob('scrape')">Run Scrape</button>
+          <button class="primary" id="btn-generate" onclick="runJob('generate')">Run Report</button>
+        </div>
+        <button id="btn-stop-poll" class="hidden" onclick="cancelPolling()">Stop Checking</button>
+      </div>
+    </section>
+
+    <section class="card" aria-live="polite">
+      <div class="card-title">
+        <span>Activity</span>
+        <span id="phase-badge" class="muted">Idle</span>
+      </div>
+      <div id="status" class="status-box muted">Ready.</div>
+      <div id="status-actions" class="actions-slot hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title"><span>Plaid Connections</span></div>
+      <div class="stack">
+        <button id="btn-plaid-connect" onclick="connectPlaid()">Connect Plaid Account</button>
+        <button id="btn-plaid-manage" onclick="managePlaid()">Manage Plaid Connections</button>
+      </div>
+    </section>
 
     <script>
-      let pollTimer = null;
+      const POLL_BASE_MS = 3000;
+      const POLL_MAX_DURATION_MS = 12 * 60 * 1000;
+      const MAX_TRANSIENT_ERRORS = 4;
+      const RETRY_BACKOFF_MS = [3000, 5000, 8000, 12000];
+
+      let pollTimeout = null;
+      let elapsedTimer = null;
+      let pollToken = 0;
+      let activeJobType = null;
+      let jobStartedMs = null;
+      let chainedReportAfterScrape = false;
+      let lastDashboardState = null;
+
+      function formatLocalTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return String(iso);
+        return d.toLocaleString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+      }
+
+      function formatRelativeAge(ageSeconds) {
+        if (ageSeconds === null || ageSeconds === undefined) return 'Unknown';
+        if (ageSeconds < 60) return ageSeconds + 's ago';
+        const mins = Math.floor(ageSeconds / 60);
+        if (mins < 60) return mins + 'm ago';
+        const hrs = Math.floor(mins / 60);
+        if (hrs < 24) return hrs + 'h ' + (mins % 60) + 'm ago';
+        const days = Math.floor(hrs / 24);
+        return days + 'd ago';
+      }
+
+      function formatElapsed(ms) {
+        const secs = Math.max(0, Math.floor(ms / 1000));
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return m + ':' + (s < 10 ? '0' : '') + s;
+      }
+
+      function clearChildren(el) {
+        while (el.firstChild) {
+          el.removeChild(el.firstChild);
+        }
+      }
+
+      function setPhase(text, cls) {
+        const el = document.getElementById('phase-badge');
+        el.textContent = text;
+        el.className = cls || 'muted';
+      }
 
       function setStatus(text, cls) {
         const el = document.getElementById('status');
-        el.className = 'status ' + (cls || 'muted');
+        el.className = 'status-box ' + (cls || 'muted');
         el.textContent = text;
       }
 
-      function runJob(jobType) {
-        setStatus('Starting ' + jobType + '...', 'muted');
+      function setStatusActions(elements) {
+        const slot = document.getElementById('status-actions');
+        clearChildren(slot);
+        if (!elements || !elements.length) {
+          slot.classList.add('hidden');
+          return;
+        }
+        elements.forEach(function(node) {
+          slot.appendChild(node);
+        });
+        slot.classList.remove('hidden');
+      }
 
+      function createActionLink(label, url) {
+        const a = document.createElement('a');
+        a.className = 'link-btn';
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = label;
+        return a;
+      }
+
+      function createActionButton(label, onClick, extraClass) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (extraClass) btn.className = extraClass;
+        btn.textContent = label;
+        btn.addEventListener('click', onClick);
+        return btn;
+      }
+
+      function setJobControlsBusy(busy) {
+        const ids = ['btn-sync-and-report', 'btn-scrape', 'btn-generate'];
+        ids.forEach(function(id) {
+          document.getElementById(id).disabled = busy;
+        });
+        const stopBtn = document.getElementById('btn-stop-poll');
+        if (busy) {
+          stopBtn.classList.remove('hidden');
+        } else {
+          stopBtn.classList.add('hidden');
+        }
+      }
+
+      function highlightManagePlaid(active) {
+        const btn = document.getElementById('btn-plaid-manage');
+        if (active) {
+          btn.classList.add('highlight');
+        } else {
+          btn.classList.remove('highlight');
+        }
+      }
+
+      function startElapsedClock() {
+        stopElapsedClock();
+        jobStartedMs = Date.now();
+        const label = document.getElementById('elapsed-label');
+        label.textContent = '0:00';
+        elapsedTimer = setInterval(function() {
+          if (jobStartedMs !== null) {
+            label.textContent = formatElapsed(Date.now() - jobStartedMs);
+          }
+        }, 1000);
+      }
+
+      function stopElapsedClock() {
+        if (elapsedTimer) {
+          clearInterval(elapsedTimer);
+          elapsedTimer = null;
+        }
+        jobStartedMs = null;
+        document.getElementById('elapsed-label').textContent = '';
+      }
+
+      function stopPolling() {
+        pollToken += 1;
+        if (pollTimeout) {
+          clearTimeout(pollTimeout);
+          pollTimeout = null;
+        }
+        activeJobType = null;
+        stopElapsedClock();
+        setJobControlsBusy(false);
+      }
+
+      function cancelPolling() {
+        const job = activeJobType || 'job';
+        chainedReportAfterScrape = false;
+        stopPolling();
+        setPhase('Stopped', 'muted');
+        setStatus('Stopped polling ' + job + '. The server job may still finish in the background.', 'muted');
+        setStatusActions([
+          createActionButton('Check ' + job + ' status', function() {
+            checkStatusOnce(job);
+          }),
+        ]);
+      }
+
+      function renderSheetOverview(state) {
+        lastDashboardState = state;
+        const container = document.getElementById('overview-body');
+        clearChildren(container);
+
+        if (!state || !state.found) {
+          container.className = 'muted';
+          container.textContent = 'Settings sheet not found.';
+          return;
+        }
+        container.className = '';
+
+        const scrapeRow = document.createElement('div');
+        scrapeRow.className = 'meta-row';
+        const scrapeLabel = document.createElement('span');
+        scrapeLabel.className = 'meta-label';
+        scrapeLabel.textContent = 'Last scrape';
+        const scrapeVal = document.createElement('span');
+        scrapeVal.className = 'meta-value';
+        if (state.lastScrapeIso) {
+          scrapeVal.textContent = formatRelativeAge(state.scrapeAgeSeconds) + ' ';
+          const pill = document.createElement('span');
+          pill.className = 'pill ' + (state.isFresh ? 'pill-fresh' : 'pill-stale');
+          pill.textContent = state.isFresh ? 'Fresh' : 'Ready';
+          scrapeVal.appendChild(pill);
+        } else {
+          scrapeVal.textContent = state.lastScrapeDisplay || 'Never';
+        }
+        scrapeRow.appendChild(scrapeLabel);
+        scrapeRow.appendChild(scrapeVal);
+        container.appendChild(scrapeRow);
+
+        const reportRow = document.createElement('div');
+        reportRow.className = 'meta-row';
+        const reportLabel = document.createElement('span');
+        reportLabel.className = 'meta-label';
+        reportLabel.textContent = 'Latest report';
+        const reportVal = document.createElement('span');
+        reportVal.className = 'meta-value';
+        if (state.reportGeneratedAt) {
+          reportVal.textContent = formatLocalTime(state.reportGeneratedAt);
+        } else {
+          reportVal.textContent = 'Not generated';
+        }
+        reportRow.appendChild(reportLabel);
+        reportRow.appendChild(reportVal);
+        container.appendChild(reportRow);
+
+        if (state.reportStatus && state.reportStatus !== 'success') {
+          const errRow = document.createElement('div');
+          errRow.className = 'notice';
+          errRow.textContent = 'Last report status: ' + state.reportStatus +
+            (state.reportError ? ' — ' + state.reportError : '');
+          container.appendChild(errRow);
+        }
+
+        if (state.isFresh && state.scrapeAgeSeconds !== null) {
+          const remainingMin = Math.max(
+            1,
+            Math.ceil((state.freshnessWindowSeconds - state.scrapeAgeSeconds) / 60)
+          );
+          const freshNote = document.createElement('div');
+          freshNote.className = 'muted';
+          freshNote.style.fontSize = '11px';
+          freshNote.style.marginTop = '4px';
+          freshNote.textContent = 'Scrape is within freshness window (~' + remainingMin + 'm remaining).';
+          container.appendChild(freshNote);
+        }
+      }
+
+      function loadSheetOverview() {
         google.script.run
-          .withSuccessHandler(function(result) {
-            if (!result.ok && result.code !== 202 && result.code !== 200) {
-              setStatus(
-                jobType + ' start failed:\n' + JSON.stringify(result.payload, null, 2),
-                'err'
-              );
-              return;
+          .withSuccessHandler(renderSheetOverview)
+          .withFailureHandler(function(err) {
+            const container = document.getElementById('overview-body');
+            container.className = 'err';
+            container.textContent = 'Could not read Sheet overview: ' + err.message;
+          })
+          .getSheetDashboardState();
+      }
+
+      function openUrlSafely(url, label) {
+        const win = window.open(url, '_blank', 'noopener,noreferrer');
+        if (!win) {
+          setPhase('Popup Blocked', 'warn');
+          setStatus(
+            'Browser blocked opening ' + label + '. Use the direct link below:',
+            'warn'
+          );
+          setStatusActions([createActionLink('Open ' + label, url)]);
+          return false;
+        }
+        return true;
+      }
+
+      function openLaunchTarget(targetPath, label) {
+        setPhase('Launching…', 'muted');
+        setStatus('Preparing secure link for ' + label + '…', 'muted');
+        setStatusActions([]);
+        google.script.run
+          .withSuccessHandler(function(url) {
+            if (openUrlSafely(url, label)) {
+              setPhase('Opened', 'ok');
+              setStatus('Opened ' + label + ' in a new tab.', 'ok');
+              setStatusActions([createActionLink('Reopen ' + label, url)]);
             }
-            setStatus(jobType + ' queued.\nPolling status...', 'muted');
-            startPolling(jobType);
           })
           .withFailureHandler(function(err) {
-            setStatus(jobType + ' start error:\n' + err.message, 'err');
+            setPhase('Error', 'err');
+            setStatus('Could not open ' + label + ':\n' + err.message, 'err');
           })
-          .startJob(jobType);
+          .getLaunchUrl(targetPath);
       }
 
       function connectPlaid() {
+        setPhase('Launching…', 'muted');
         setStatus('Opening secure Plaid connection…', 'muted');
+        setStatusActions([]);
         google.script.run
-          .withSuccessHandler(function(url) { window.open(url, '_blank'); setStatus('Complete Plaid Link in the new tab, then return here.', 'muted'); })
-          .withFailureHandler(function(err) { setStatus('Could not open Plaid Link:\n' + err.message, 'err'); })
+          .withSuccessHandler(function(url) {
+            if (openUrlSafely(url, 'Plaid Link')) {
+              setPhase('Waiting', 'muted');
+              setStatus('Complete Plaid Link in the new tab, then return here.', 'muted');
+              setStatusActions([createActionLink('Open Plaid Link again', url)]);
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPhase('Error', 'err');
+            setStatus('Could not open Plaid Link:\n' + err.message, 'err');
+          })
           .getPlaidConnectUrl();
       }
 
       function managePlaid() {
+        highlightManagePlaid(false);
+        setPhase('Launching…', 'muted');
         setStatus('Opening Plaid connection manager…', 'muted');
+        setStatusActions([]);
         google.script.run
-          .withSuccessHandler(function(url) { window.open(url, '_blank'); })
+          .withSuccessHandler(function(url) {
+            if (openUrlSafely(url, 'Plaid Connections')) {
+              setPhase('Opened', 'ok');
+              setStatus('Opened Plaid connection manager in a new tab.', 'ok');
+              setStatusActions([createActionLink('Open Plaid Connections', url)]);
+            }
+          })
           .withFailureHandler(function(err) {
+            setPhase('Error', 'err');
             setStatus('Could not open Plaid connections:\n' + err.message, 'err');
           })
           .getPlaidConnectionsUrl();
       }
 
-      function startPolling(jobType) {
+      function runSyncAndReport() {
+        chainedReportAfterScrape = true;
+        if (lastDashboardState && lastDashboardState.isFresh) {
+          setPhase('Fresh — Generating', 'muted');
+          setStatus('Scrape is already fresh in Settings!D5. Skipping directly to report generation…', 'muted');
+          chainedReportAfterScrape = false;
+          runJob('generate');
+          return;
+        }
+        runJob('scrape');
+      }
+
+      function handleTerminalPayload(jobType, p) {
         stopPolling();
-        pollTimer = setInterval(function() {
-          google.script.run
-            .withSuccessHandler(function(result) {
-              const p = result.payload || {};
-              if (p.state === 'running' || p.state === 'queued') {
-                setStatus(
-                  jobType + ' ' + p.state + '...\n' +
-                  (p.job_id ? 'Job: ' + p.job_id + '\n' : '') +
-                  (p.created_at ? 'Started: ' + (p.started_at || p.created_at) + '\n' : ''),
-                  'muted'
-                );
-                return;
-              }
+        highlightManagePlaid(false);
+        const completedAt = formatLocalTime(p.last_successful_at || p.finished_at);
 
+        if (p.state === 'succeeded') {
+          loadSheetOverview();
+          if (jobType === 'scrape' && chainedReportAfterScrape) {
+            chainedReportAfterScrape = false;
+            setPhase('Scrape Done', 'ok');
+            setStatus('Scrape succeeded. Starting report generation…', 'ok');
+            runJob('generate');
+            return;
+          }
+          setPhase('Succeeded', 'ok');
+          setStatus(
+            jobType + ' succeeded.' + (completedAt ? '\nCompleted: ' + completedAt : ''),
+            'ok'
+          );
+          if (jobType === 'generate') {
+            setStatusActions([
+              createActionButton('Open Spend Report', function() {
+                openLaunchTarget('/reports/spend_profile.html', 'Spend Report');
+              }, 'accent'),
+              createActionButton('Download Outliers CSV', function() {
+                openLaunchTarget('/reports/outliers.csv', 'Outliers CSV');
+              }),
+            ]);
+          } else {
+            setStatusActions([
+              createActionButton('Generate Updated Report', function() {
+                runJob('generate');
+              }, 'primary'),
+            ]);
+          }
+          return;
+        }
+
+        if (p.state === 'skipped') {
+          loadSheetOverview();
+          if (jobType === 'scrape' && chainedReportAfterScrape) {
+            chainedReportAfterScrape = false;
+            setPhase('Fresh — Generating', 'ok');
+            setStatus(
+              'Scrape skipped (' + (p.skip_reason || 'still fresh') + '). Starting report generation…',
+              'ok'
+            );
+            runJob('generate');
+            return;
+          }
+          setPhase('Skipped (Fresh)', 'ok');
+          setStatus(
+            'Scrape skipped.\n' +
+            (p.skip_reason || 'Last scrape is still within the freshness window.') +
+            (completedAt ? '\nLast scraped: ' + completedAt : ''),
+            'ok'
+          );
+          setStatusActions([
+            createActionButton('Run Report Instead', function() {
+              runJob('generate');
+            }, 'primary'),
+          ]);
+          return;
+        }
+
+        chainedReportAfterScrape = false;
+        if (p.state === 'idle') {
+          setPhase('Idle', 'warn');
+          setStatus(
+            'No active ' + jobType + ' job on server (the server may have restarted). Check Sheet Overview or start a new run.',
+            'warn'
+          );
+          setStatusActions([
+            createActionButton('Retry ' + jobType, function() {
+              runJob(jobType);
+            }, 'primary'),
+          ]);
+          return;
+        }
+
+        setPhase('Failed', 'err');
+        let message = jobType + ' failed.\n' + (p.error || JSON.stringify(p, null, 2));
+        const actions = [];
+
+        if (p.error_code === 'reauthentication_required' || p.error_code === 'account_access_required') {
+          highlightManagePlaid(true);
+          message += '\n\nAction needed: reconnect your bank in Plaid Connections.';
+          actions.push(createActionButton('Open Plaid Connections', managePlaid, 'highlight'));
+        } else if (p.error_code === 'no_connected_items') {
+          message += '\n\nConnect and approve a Plaid account first.';
+          actions.push(createActionButton('Connect Plaid Account', connectPlaid, 'accent'));
+        } else if (p.error_code === 'partial_sync_failed') {
+          highlightManagePlaid(true);
+          message += '\n\nSuccessful items were saved. Check failed accounts in Plaid Connections, then retry.';
+          actions.push(createActionButton('Manage Plaid Connections', managePlaid, 'highlight'));
+          actions.push(createActionButton('Retry Scrape', function() { runJob('scrape'); }, 'primary'));
+        } else if (p.error_code === 'worker_interrupted') {
+          message += '\n\nThe scraper worker stopped early. A retry is safe.';
+          actions.push(createActionButton('Retry Scrape', function() { runJob('scrape'); }, 'primary'));
+        } else if (p.error_code === 'empower_cloudflare_challenge') {
+          message += '\n\nWait before retrying. Repeated requests can prolong the block.';
+        } else {
+          actions.push(createActionButton('Retry ' + jobType, function() { runJob(jobType); }));
+        }
+
+        setStatus(message, 'err');
+        setStatusActions(actions);
+      }
+
+      function runJob(jobType) {
+        stopPolling();
+        highlightManagePlaid(false);
+        setJobControlsBusy(true);
+        startElapsedClock();
+        activeJobType = jobType;
+        const myToken = pollToken;
+
+        setPhase('Waking Fly…', 'muted');
+        setStatus('Waking server and starting ' + jobType + '…', 'muted');
+        setStatusActions([]);
+
+        google.script.run
+          .withSuccessHandler(function(result) {
+            if (myToken !== pollToken) return;
+            const p = (result && result.payload) || {};
+
+            if (result.code === 409 && (p.state === 'queued' || p.state === 'running')) {
+              setPhase('Attached', 'muted');
+              setStatus(jobType + ' is already ' + p.state + '. Tracking progress…', 'muted');
+              beginPolling(jobType, myToken);
+              return;
+            }
+
+            if (!result.ok) {
+              chainedReportAfterScrape = false;
               stopPolling();
-
-              if (p.state === 'succeeded') {
-                setStatus(
-                  jobType + ' succeeded.\n' +
-                  (p.report_url ? 'Report: ' + p.report_url + '\n' : '') +
-                  (p.outlier_url ? 'Outliers: ' + p.outlier_url + '\n' : '') +
-                  (p.last_successful_at ? 'Completed: ' + p.last_successful_at : ''),
-                  'ok'
-                );
-                return;
-              }
-
-              if (p.state === 'skipped') {
-                setStatus(
-                  jobType + ' skipped.\n' +
-                  (p.skip_reason ? p.skip_reason : ''),
-                  'ok'
-                );
-                return;
-              }
-
+              setPhase('Start Failed', 'err');
               setStatus(
-                jobType + ' failed.\n' +
-                (p.error ? p.error : JSON.stringify(p, null, 2)) +
-                (p.error_code === 'empower_cloudflare_challenge'
-                  ? '\n\nWait before retrying. Repeated requests can prolong the block.'
-                  : ''),
+                jobType + ' start failed (HTTP ' + result.code + '):\n' +
+                (p.error || JSON.stringify(p, null, 2)),
                 'err'
               );
-            })
-            .withFailureHandler(function(err) {
-              stopPolling();
-              setStatus(jobType + ' status error:\n' + err.message, 'err');
-            })
-            .getJobStatus(jobType);
-        }, 3000);
+              setStatusActions([
+                createActionButton('Retry ' + jobType, function() { runJob(jobType); }),
+              ]);
+              return;
+            }
+
+            if (p.state === 'skipped' || p.state === 'succeeded' || p.state === 'failed') {
+              handleTerminalPayload(jobType, p);
+              return;
+            }
+
+            setPhase(jobType === 'scrape' ? 'Starting Worker…' : 'Queued…', 'muted');
+            setStatus(
+              jobType + ' queued.\n' +
+              (jobType === 'scrape' ? 'Starting Fly scraper worker…' : 'Preparing report…'),
+              'muted'
+            );
+            beginPolling(jobType, myToken);
+          })
+          .withFailureHandler(function(err) {
+            if (myToken !== pollToken) return;
+            chainedReportAfterScrape = false;
+            stopPolling();
+            setPhase('Error', 'err');
+            setStatus(jobType + ' start error:\n' + err.message, 'err');
+          })
+          .startJob(jobType);
       }
 
-      function stopPolling() {
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
+      function checkStatusOnce(jobType) {
+        stopPolling();
+        setJobControlsBusy(true);
+        startElapsedClock();
+        activeJobType = jobType;
+        setPhase('Checking…', 'muted');
+        setStatus('Checking ' + jobType + ' status…', 'muted');
+        setStatusActions([]);
+        beginPolling(jobType, pollToken);
       }
+
+      function beginPolling(jobType, token) {
+        const deadline = Date.now() + POLL_MAX_DURATION_MS;
+        let consecutiveErrors = 0;
+
+        function scheduleNext(delayMs) {
+          if (token !== pollToken) return;
+          pollTimeout = setTimeout(pollOnce, delayMs);
+        }
+
+        function handleTransientFailure(detail) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors > MAX_TRANSIENT_ERRORS) {
+            chainedReportAfterScrape = false;
+            stopPolling();
+            setPhase('Unreachable', 'err');
+            setStatus(
+              'Lost contact while polling ' + jobType + ':\n' + detail +
+              '\nThe job may still be running on Fly.',
+              'err'
+            );
+            setStatusActions([
+              createActionButton('Check ' + jobType + ' status', function() {
+                checkStatusOnce(jobType);
+              }),
+            ]);
+            return;
+          }
+          const delay = RETRY_BACKOFF_MS[Math.min(consecutiveErrors - 1, RETRY_BACKOFF_MS.length - 1)];
+          setPhase('Retrying…', 'warn');
+          setStatus(
+            'Temporary status error (' + consecutiveErrors + '/' + MAX_TRANSIENT_ERRORS +
+            '): ' + detail + '\nRetrying in ' + Math.round(delay / 1000) + 's…',
+            'warn'
+          );
+          scheduleNext(delay);
+        }
+
+        function pollOnce() {
+          if (token !== pollToken) return;
+          if (Date.now() > deadline) {
+            chainedReportAfterScrape = false;
+            stopPolling();
+            setPhase('Timed Out', 'warn');
+            setStatus(
+              'Stopped polling ' + jobType + ' after 12 minutes. Check status again to see if it finished.',
+              'warn'
+            );
+            setStatusActions([
+              createActionButton('Check ' + jobType + ' status', function() {
+                checkStatusOnce(jobType);
+              }),
+            ]);
+            return;
+          }
+
+          google.script.run
+            .withSuccessHandler(function(result) {
+              if (token !== pollToken) return;
+              if (!result || !result.ok) {
+                const code = result ? result.code : 0;
+                const msg = (result && result.payload && result.payload.error) || ('HTTP ' + code);
+                handleTransientFailure(msg);
+                return;
+              }
+              consecutiveErrors = 0;
+              const p = result.payload || {};
+              if (p.state === 'queued' || p.state === 'running') {
+                const phaseText =
+                  p.state === 'queued'
+                    ? (jobType === 'scrape' ? 'Starting Worker…' : 'Queued…')
+                    : (jobType === 'scrape' ? 'Syncing…' : 'Building Report…');
+                setPhase(phaseText, 'muted');
+                const ts = formatLocalTime(p.started_at || p.created_at);
+                setStatus(
+                  jobType + ' ' + p.state + '…\n' +
+                  (p.job_id ? 'Job: ' + p.job_id.slice(0, 12) + '\n' : '') +
+                  (ts ? (p.started_at ? 'Started: ' : 'Queued: ') + ts : ''),
+                  'muted'
+                );
+                scheduleNext(POLL_BASE_MS);
+                return;
+              }
+              handleTerminalPayload(jobType, p);
+            })
+            .withFailureHandler(function(err) {
+              if (token !== pollToken) return;
+              handleTransientFailure(err && err.message ? err.message : String(err));
+            })
+            .getJobStatus(jobType);
+        }
+
+        scheduleNext(POLL_BASE_MS);
+      }
+
+      document.addEventListener('DOMContentLoaded', loadSheetOverview);
     </script>
   </body>
 </html>

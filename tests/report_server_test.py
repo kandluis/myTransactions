@@ -26,7 +26,11 @@ def reset_job_registry(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(report_server, "_last_terminal_job", None)
     monkeypatch.setattr(report_server, "_current_scrape_job", None)
     monkeypatch.setattr(report_server, "_last_terminal_scrape_job", None)
+    monkeypatch.setattr(report_server, "_scrape_status_cache_ts", 0.0)
+    monkeypatch.setattr(report_server, "_scrape_status_cache_job", None)
     monkeypatch.setattr(report_server, "_plaid_approval_lock", threading.Lock())
+    monkeypatch.setattr(report_server, "_plaid_state_lock", threading.RLock())
+    report_server._launch_nonces.clear()
     monkeypatch.setattr(report_server, "_load_durable_scrape_job", lambda: None)
     monkeypatch.setattr(report_server, "_save_durable_scrape_job", lambda _job: None)
     monkeypatch.setattr(report_server.fly_machine, "is_configured", lambda: True)
@@ -219,15 +223,21 @@ def test_plaid_approval_is_single_flight_and_idempotent(client, monkeypatch) -> 
 def test_plaid_approval_resumes_a_persisted_merge(client, monkeypatch) -> None:
     store = _ApprovalStore(_pending_approval_state("merging"))
     sheet = _ApprovalSheet(pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES))
+    flags: list[bool] = []
     monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: sheet)
     monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
-    monkeypatch.setattr(report_server.remote, "UpdateGoogleSheet", lambda *_: None)
+    monkeypatch.setattr(
+        report_server.remote,
+        "UpdateGoogleSheet",
+        lambda *_args, **kwargs: flags.append(bool(kwargs.get("mark_scrape_success"))),
+    )
 
     response = client.post("/plaid/approve/item?token=test-token")
     status = client.get("/plaid/approve/item/status?token=test-token")
 
     assert response.status_code == 200
     assert status.get_json()["state"] == "active"
+    assert flags == [False]
 
 
 def test_plaid_approval_rejects_a_second_in_flight_request(client, monkeypatch) -> None:
@@ -352,7 +362,8 @@ def test_reconnect_is_available_and_preserves_oauth_session(client, reconnect_se
     store, api = reconnect_setup
     page = client.get("/plaid/connections?token=test-token")
     assert b"Plaid cannot access the linked accounts" in page.data
-    assert b"/plaid/reauth/item?token=test-token" in page.data
+    assert b"/plaid/reauth/item" in page.data
+    assert b"token=test-token" not in page.data
 
     with client.session_transaction() as session:
         session["plaid_link_authorized"] = True
@@ -803,7 +814,7 @@ def test_generate_starts_background_job_and_returns_accepted(
     assert payload["state"] in {"queued", "running"}
     assert payload["active"] is True
     assert payload["job_id"]
-    assert payload["status_url"] == "/generate/status?token=test-token"
+    assert payload["status_url"] == "/generate/status"
     assert started.wait(timeout=5)
 
     running = _wait_for_generate_status(client, "running")
@@ -944,7 +955,7 @@ def test_scrape_queues_durable_worker_and_returns_accepted(
     assert payload["state"] in {"queued", "running"}
     assert payload["active"] is True
     assert payload["job_id"]
-    assert payload["status_url"] == "/scrape/status?token=test-token"
+    assert payload["status_url"] == "/scrape/status"
     assert saved[0].state == "queued"
     assert saved[0].job_id == payload["job_id"]
 
@@ -1035,3 +1046,484 @@ def test_scrape_status_is_idle_before_any_job(client) -> None:
 
     assert response.status_code == 200
     assert response.get_json() == {"state": "idle", "active": False}
+
+
+def test_secret_key_never_reuses_report_token_or_dev_placeholder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FLASK_SESSION_SECRET", raising=False)
+    monkeypatch.setenv("REPORT_TOKEN", "prod-secret-token")
+
+    secret = report_server._resolve_session_secret()
+
+    assert secret
+    assert secret != "prod-secret-token"
+    assert secret != "development-only-change-me"
+
+
+def test_security_headers_and_secure_cookie_flags(client, monkeypatch) -> None:
+    monkeypatch.setenv("FLY_APP_NAME", "mint-scraper")
+    response = client.get(
+        "/health",
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert response.headers["Cache-Control"] == "no-store"
+
+    launch = client.post(
+        "/auth/launch",
+        headers={"X-Report-Token": "test-token", "X-Forwarded-Proto": "https"},
+        json={"next": "/"},
+    )
+    assert launch.status_code == 200
+    exchange = client.get(
+        launch.get_json()["path"],
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert exchange.status_code == 302
+    set_cookie = exchange.headers.get("Set-Cookie", "")
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=Lax" in set_cookie
+    assert "Secure" in set_cookie
+
+
+def test_auth_launch_exchange_is_single_use_and_blocks_open_redirects(
+    client,
+) -> None:
+    # Query token must not be accepted on /auth/launch; header is required.
+    assert client.post("/auth/launch?token=test-token").status_code == 403
+
+    launch = client.post(
+        "/auth/launch",
+        headers={"X-Report-Token": "test-token"},
+        json={"next": "https://evil.example/phish"},
+    )
+    assert launch.status_code == 200
+    payload = launch.get_json()
+    assert payload["next"] == "/"
+    assert "test-token" not in payload["url"]
+
+    first = client.get(payload["path"])
+    assert first.status_code == 302
+    assert first.headers["Location"] == "/"
+
+    replay = client.get(payload["path"])
+    assert replay.status_code == 403
+
+
+def test_browser_token_get_promotes_to_session_cookie_and_redirects(
+    client, monkeypatch
+) -> None:
+    store = _ApprovalStore({"items": {}})
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: object())
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+
+    redirected = client.get(
+        "/plaid/connections?token=test-token",
+        headers={"Accept": "text/html,application/xhtml+xml"},
+    )
+    assert redirected.status_code == 302
+    assert redirected.headers["Location"] == "/plaid/connections"
+
+    clean = client.get(
+        "/plaid/connections",
+        headers={"Accept": "text/html"},
+    )
+    assert clean.status_code == 200
+    assert b"Manage Plaid connections" in clean.data
+    assert b"test-token" not in clean.data
+
+
+def test_csrf_required_for_cookie_authenticated_post_but_not_header_token(
+    client, monkeypatch
+) -> None:
+    monkeypatch.setattr(report_server, "_load_last_scrape_at", lambda: None)
+
+    launch = client.post(
+        "/auth/launch",
+        headers={"X-Report-Token": "test-token"},
+        json={"next": "/"},
+    )
+    client.get(launch.get_json()["path"])
+
+    # Cookie-only POST without CSRF header is rejected.
+    blocked = client.post("/scrape")
+    assert blocked.status_code == 403
+    assert blocked.get_json()["error"] == "invalid csrf token"
+
+    with client.session_transaction() as sess:
+        csrf = sess["csrf_token"]
+
+    allowed = client.post("/scrape", headers={"X-CSRF-Token": csrf})
+    assert allowed.status_code == 202
+
+    # Header-token authenticated POST remains CSRF-exempt.
+    monkeypatch.setattr(report_server, "_load_durable_scrape_job", lambda: None)
+    header_ok = client.post("/scrape", headers={"X-Report-Token": "test-token"})
+    assert header_ok.status_code == 202
+
+
+def test_dashboard_hub_renders_overview_and_quota(client, monkeypatch, tmp_path: Path):
+    state = _pending_approval_state("active")
+    state["items"]["item"]["institution_name"] = "Chase"
+    store = _ApprovalStore(state)
+    (tmp_path / report_publisher.SPEND_REPORT_FILENAME).write_text("<html>ok</html>")
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: object())
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+    monkeypatch.setattr(report_server, "_load_last_scrape_at", lambda: None)
+
+    assert client.get("/").status_code == 403
+    page = client.get("/", headers={"X-Report-Token": "test-token"})
+    assert page.status_code == 200
+    assert b"Spend Dashboard" in page.data
+    assert b"Chase" in page.data
+    assert b"1 / 9 used" in page.data
+    assert b"Outliers &amp; Top Merchants Explorer" in page.data
+
+
+def test_api_outliers_and_merchants_filter_and_aggregate(
+    client, tmp_path: Path
+) -> None:
+    assert client.get("/api/outliers").status_code == 403
+
+    empty = client.get("/api/outliers", headers={"X-Report-Token": "test-token"})
+    assert empty.status_code == 200
+    assert empty.get_json() == {"available": False, "total": 0, "rows": []}
+
+    outlier_csv = tmp_path / report_publisher.OUTLIER_REPORT_FILENAME
+    outlier_csv.write_text(
+        "Date,Merchant,Category,Account,Amount,Description\n"
+        "2026-08-01,Delta Air,Travel,Amex,-850.00,Flight\n"
+        "2026-08-05,Delta Air,Travel,Amex,-450.00,Flight 2\n"
+        "2026-08-06,Costco,Shopping,Visa,-320.50,Warehouse\n",
+        encoding="utf-8",
+    )
+
+    resp = client.get(
+        "/api/outliers?category=travel&q=delta",
+        headers={"X-Report-Token": "test-token"},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["available"] is True
+    assert data["total"] == 2
+    assert len(data["rows"]) == 2
+
+    merchants = client.get(
+        "/api/merchants",
+        headers={"X-Report-Token": "test-token"},
+    ).get_json()
+    assert merchants["available"] is True
+    assert merchants["total"] == 2
+    assert merchants["merchants"][0]["merchant"] == "Delta Air"
+    assert merchants["merchants"][0]["count"] == 2
+    assert merchants["merchants"][0]["total_amount"] == -1300.0
+
+
+def test_scrape_skipped_not_shadowed_by_older_durable_job_and_reads_once(
+    client, monkeypatch
+) -> None:
+    old_completed = report_server.ScrapeJob(
+        job_id="old-job",
+        state="succeeded",
+        created_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:01:00+00:00",
+        last_successful_at="2026-01-01T00:01:00+00:00",
+    )
+    load_calls = 0
+
+    def load_durable():
+        nonlocal load_calls
+        load_calls += 1
+        return old_completed
+
+    last_scrape = datetime.now(timezone.utc) - timedelta(minutes=2)
+    monkeypatch.setattr(report_server, "_load_durable_scrape_job", load_durable)
+    monkeypatch.setattr(report_server, "_load_last_scrape_at", lambda: last_scrape)
+
+    post_resp = client.post("/scrape", headers={"X-Report-Token": "test-token"})
+    assert post_resp.status_code == 200
+    assert post_resp.get_json()["state"] == "skipped"
+    assert load_calls == 1
+
+    load_calls = 0
+    status_resp = client.get("/scrape/status", headers={"X-Report-Token": "test-token"})
+    assert status_resp.status_code == 200
+    assert status_resp.get_json()["state"] == "skipped"
+    assert load_calls == 1
+
+
+def test_terminalize_stale_scrape_job_checks_queued_and_logs_fly_errors(
+    monkeypatch, caplog
+) -> None:
+    saved: list[report_server.ScrapeJob] = []
+    queued = report_server.ScrapeJob(
+        job_id="stuck-queued",
+        state="queued",
+        created_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+    )
+    monkeypatch.setattr(report_server, "_save_durable_scrape_job", saved.append)
+    monkeypatch.setattr(
+        report_server.fly_machine, "scraper_machine_state", lambda: "destroyed"
+    )
+
+    report_server._terminalize_stale_scrape_job(queued)
+
+    assert queued.state == "failed"
+    assert queued.error_code == "worker_interrupted"
+    assert saved == [queued]
+
+    running = report_server.ScrapeJob(
+        job_id="fly-err-job",
+        state="running",
+        created_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+        started_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+    )
+
+    def fail_state() -> str:
+        raise report_server.fly_machine.FlyMachineError("Fly API 500")
+
+    monkeypatch.setattr(report_server.fly_machine, "scraper_machine_state", fail_state)
+    report_server._terminalize_stale_scrape_job(running)
+    assert running.state == "running"
+    assert "Could not verify scraper machine state" in caplog.text
+
+
+def test_persisted_generate_status_survives_restart_and_marks_interrupted(
+    client, monkeypatch
+) -> None:
+    interrupted = report_server.GenerateJob(
+        job_id="gen-123",
+        state="running",
+        created_at="2026-08-24T00:00:00+00:00",
+        started_at="2026-08-24T00:00:01+00:00",
+    )
+    report_server._save_persisted_generate_job(interrupted)
+    monkeypatch.setattr(report_server, "_current_job", None)
+    monkeypatch.setattr(report_server, "_last_terminal_job", None)
+
+    resp = client.get("/generate/status", headers={"X-Report-Token": "test-token"})
+    payload = resp.get_json()
+    assert resp.status_code == 200
+    assert payload["job_id"] == "gen-123"
+    assert payload["state"] == "failed"
+    assert "interrupted" in payload["error"].lower()
+
+
+def test_plaid_connect_renders_html_and_actionable_409_for_browsers(
+    client, monkeypatch, mocker
+) -> None:
+    store = _ApprovalStore({"items": {}})
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: object())
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+    monkeypatch.setattr(plaid_source, "is_configured", lambda: True)
+    api = mocker.patch.object(plaid_source, "PlaidClient").return_value
+    api.create_link_token.return_value = {"link_token": "link-sandbox-123"}
+
+    ok_page = client.get("/plaid/connect", headers={"X-Report-Token": "test-token"})
+    assert ok_page.status_code == 200
+    assert b"https://cdn.plaid.com/link/v2/stable/link-initialize.js" in ok_page.data
+    assert b"link-sandbox-123" in ok_page.data
+
+    # Second visit while link_in_progress renders actionable HTML for browsers.
+    conflict_html = client.get(
+        "/plaid/connect",
+        headers={"X-Report-Token": "test-token", "Accept": "text/html"},
+    )
+    assert conflict_html.status_code == 409
+    assert b"Cancel unfinished connection" in conflict_html.data
+
+    # Fill standard item slots (9 of 10) -> actionable reserve button for browsers.
+    with client.session_transaction() as sess:
+        sess.pop("plaid_link_in_progress", None)
+    store.state["items"] = {f"i{n}": {"status": "active"} for n in range(9)}
+    reserve_html = client.get(
+        "/plaid/connect",
+        headers={"X-Report-Token": "test-token", "Accept": "text/html"},
+    )
+    assert reserve_html.status_code == 409
+    assert b"/plaid/connect?use_reserve=1" in reserve_html.data
+
+
+def test_plaid_exchange_checks_max_items_before_token_exchange_and_handles_errors(
+    client, monkeypatch, mocker
+) -> None:
+    full_state = {"items": {f"i{n}": {"status": "active"} for n in range(10)}}
+    store = _ApprovalStore(full_state)
+    sheet = _ApprovalSheet(pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES))
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: sheet)
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+    api = mocker.patch.object(plaid_source, "PlaidClient").return_value
+
+    with client.session_transaction() as sess:
+        sess["plaid_link_authorized"] = True
+        sess["plaid_link_in_progress"] = True
+        sess["plaid_link_flow_id"] = "flow-1"
+
+    blocked = client.post(
+        "/plaid/exchange",
+        json={"public_token": "pub-1", "flow_id": "flow-1"},
+    )
+    assert blocked.status_code == 409
+    api.exchange_public_token.assert_not_called()
+
+    # Now allow staging, but simulate a PlaidError -> JSON 502 + clears in_progress.
+    store.state["items"] = {}
+    api.exchange_public_token.side_effect = plaid_source.PlaidError(
+        "sync_failed", "Plaid unavailable"
+    )
+    with client.session_transaction() as sess:
+        sess["plaid_link_authorized"] = True
+        sess["plaid_link_in_progress"] = True
+        sess["plaid_link_flow_id"] = "flow-2"
+
+    failed = client.post(
+        "/plaid/exchange",
+        json={"public_token": "pub-2", "flow_id": "flow-2"},
+    )
+    assert failed.status_code == 502
+    assert failed.get_json()["error_code"] == "sync_failed"
+    with client.session_transaction() as sess:
+        assert "plaid_link_in_progress" not in sess
+
+    # Successful exchange stages pending_review item with institution_name.
+    api.exchange_public_token.side_effect = None
+    api.exchange_public_token.return_value = {
+        "item_id": "new-item",
+        "access_token": "access-new",
+    }
+    api.sync.return_value = ([], [], [], "cursor-1")
+    api.accounts.return_value = [{"account_id": "acc-1", "name": "Checking"}]
+    with client.session_transaction() as sess:
+        sess["plaid_link_authorized"] = True
+        sess["plaid_link_in_progress"] = True
+        sess["plaid_link_flow_id"] = "flow-3"
+
+    ok = client.post(
+        "/plaid/exchange",
+        json={
+            "public_token": "pub-3",
+            "institution_name": "StarOne",
+            "flow_id": "flow-3",
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.get_json()["review_url"] == "/plaid/review/new-item"
+    assert store.state["items"]["new-item"]["institution_name"] == "StarOne"
+
+
+def test_plaid_selection_updates_mappings_and_review_supports_merging_and_totals(
+    client, monkeypatch
+) -> None:
+    state = _pending_approval_state("pending_review")
+    # Add 15 excluded transfer rows so excluded_total (15) > preview cap (12).
+    for idx in range(15):
+        state["items"]["item"]["pending_transactions"].append(
+            {
+                "account_id": "account",
+                "transaction_id": f"tx-{idx}",
+                "date": f"2026-08-{(idx % 28) + 1:02d}",
+                "amount": -45.0,
+                "merchant_name": f"Transfer {idx}",
+                "name": f"Transfer {idx}",
+                "personal_finance_category": {"primary": "TRANSFER_IN"},
+            }
+        )
+    store = _ApprovalStore(state)
+    sheet = _ApprovalSheet(pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES))
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: sheet)
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+
+    review_page = client.get(
+        "/plaid/review/item", headers={"X-Report-Token": "test-token"}
+    )
+    assert review_page.status_code == 200
+    assert b"15 staged row(s) were excluded" in review_page.data
+    assert b"showing 12 of" in review_page.data
+    assert b"-$12.50" in review_page.data
+    assert b"<th>Category</th>" in review_page.data
+
+    sel = client.post(
+        "/plaid/selection/item",
+        headers={"X-Report-Token": "test-token"},
+        json={
+            "account_ids": ["account"],
+            "account_mappings": {"account": "Amex Platinum"},
+        },
+    )
+    assert sel.status_code == 200
+    assert (
+        store.state["items"]["item"]["account_mappings"]["account"] == "Amex Platinum"
+    )
+
+    # Wedged merging item remains accessible on /plaid/review/<id> with Retry CTA
+    # and removable on /plaid/connections when no merge is actively in-flight.
+    store.state["items"]["item"]["status"] = "merging"
+    merging_page = client.get(
+        "/plaid/review/item", headers={"X-Report-Token": "test-token"}
+    )
+    assert merging_page.status_code == 200
+    assert b"Retry initial merge" in merging_page.data
+
+    conns_page = client.get(
+        "/plaid/connections", headers={"X-Report-Token": "test-token"}
+    )
+    assert conns_page.status_code == 200
+    assert b"Retry initial merge" in conns_page.data
+    assert b'data-item-id="item"' in conns_page.data
+    assert b"onclick=" not in conns_page.data
+
+
+def test_plaid_removal_does_not_advance_scrape_freshness(client, monkeypatch) -> None:
+    state = _pending_approval_state("active")
+    state["items"]["item"]["imported_transaction_ids"] = ["plaid:owned"]
+    store = _ApprovalStore(state)
+    existing = pd.DataFrame(
+        [["2026-08-01", "Owned", -10, "Food", "Amex", "plaid:owned", "Owned"]],
+        columns=config.GLOBAL.COLUMN_NAMES,
+    )
+    sheet = _ApprovalSheet(existing)
+    flags: list[bool] = []
+
+    class FakePlaidClient:
+        def remove_item(self, _access_token: str) -> None:
+            return None
+
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: sheet)
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+    monkeypatch.setattr(plaid_source, "PlaidClient", FakePlaidClient)
+    monkeypatch.setattr(
+        report_server.remote,
+        "UpdateGoogleSheet",
+        lambda *_args, **kwargs: flags.append(bool(kwargs.get("mark_scrape_success"))),
+    )
+
+    resp = client.post(
+        "/plaid/connections/item/remove",
+        headers={"X-Report-Token": "test-token"},
+        json={"remove_transactions": True},
+    )
+    assert resp.status_code == 200
+    assert flags == [False]
+
+
+def test_plaid_reauth_409_clears_link_in_progress_so_user_can_retry(
+    client, reconnect_setup
+) -> None:
+    _store, api = reconnect_setup
+    api.accounts.return_value = []
+    with client.session_transaction() as sess:
+        sess["plaid_reauth_item_id"] = "item"
+        sess["plaid_link_in_progress"] = True
+        sess["plaid_link_flow_id"] = "test-flow"
+
+    resp = client.post("/plaid/reauth/complete", json={"flow_id": "test-flow"})
+    assert resp.status_code == 409
+    with client.session_transaction() as sess:
+        assert "plaid_link_in_progress" not in sess
+
+    retry = client.get("/plaid/reauth/item", headers={"X-Report-Token": "test-token"})
+    assert retry.status_code == 200
+    assert b"https://cdn.plaid.com/link/v2/stable/link-initialize.js" in retry.data

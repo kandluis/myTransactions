@@ -13,10 +13,13 @@ import json
 import logging
 import os
 import re
+import time
+import zlib
 from datetime import datetime, timedelta, timezone
-from typing import Any, Hashable, Iterable, Optional
+from typing import Any, Callable, Hashable, Iterable, Mapping, Optional, TypeVar
 
 import pandas as pd
+import pygsheets
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -28,16 +31,43 @@ STATE_SHEET_TITLE = "Plaid State"
 STATE_CELL = "A2"
 STATE_MAX_CHUNK_SIZE = 45_000
 STATE_MAX_CHUNKS = 200
+STATE_WORKSHEET_ROWS = STATE_MAX_CHUNKS + 5
 MAX_ITEMS = 10
 RESERVED_ITEMS = 1
+MAX_IMPORTED_TRANSACTION_IDS = 5_000
+MAX_POST_ATTEMPTS = 3
+POST_RETRY_DELAYS = (0.5, 1.0)
+MAX_SYNC_RESTARTS = 3
+MAX_SYNC_PAGES = 100
+MAX_TRANSACTIONS_PAGES = 100
+_COMPRESSED_STATE_PREFIX = b"\x01"
+_RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
+_RETRYABLE_PLAID_CODES = {"RATE_LIMIT_EXCEEDED", "PRODUCT_NOT_READY"}
+_TRUTHY_ENV_VALUES = {"1", "true", "yes", "y"}
+
+PLAID_DETAILED_CATEGORY_MAP: dict[str, str] = {
+    "FOOD_AND_DRINK_GROCERIES": "Groceries",
+    "FOOD_AND_DRINK_COFFEE": "Food/Dining Coffee/Cafes",
+    "RENT_AND_UTILITIES_RENT": "Rent",
+}
+
+T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
 
 class PlaidError(utils.ScraperError):
-    def __init__(self, code: str, message: str, *, request_id: str = ""):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        request_id: str = "",
+        plaid_error_code: str = "",
+    ):
         super().__init__(message)
         self.code = code
         self.request_id = request_id
+        self.plaid_error_code = plaid_error_code
 
 
 def _safe_error_message(message: object, payload: dict[str, Any]) -> str:
@@ -54,17 +84,88 @@ def is_configured() -> bool:
     return bool(os.getenv("PLAID_CLIENT_ID") and os.getenv("PLAID_SECRET"))
 
 
+def _exclude_pending_enabled() -> bool:
+    return os.getenv("PLAID_EXCLUDE_PENDING", "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _max_tracked_txn_ids() -> int:
+    raw = os.getenv("PLAID_MAX_TRACKED_TXN_IDS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return MAX_IMPORTED_TRANSACTION_IDS
+
+
+def bound_imported_transaction_ids(
+    prior_ids: Iterable[Any],
+    added_ids: Iterable[str],
+    removed_ids: Iterable[str],
+    *,
+    limit: Optional[int] = None,
+) -> list[str]:
+    """Maintain a bounded list of tracked Plaid transaction IDs per item."""
+    cap = limit if limit is not None else _max_tracked_txn_ids()
+    removed = {str(txn_id) for txn_id in removed_ids}
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for txn_id in prior_ids:
+        val = str(txn_id)
+        if val and val not in removed and val not in seen:
+            ordered.append(val)
+            seen.add(val)
+    for txn_id in added_ids:
+        val = str(txn_id)
+        if val and val not in removed:
+            if val in seen:
+                ordered.remove(val)
+            ordered.append(val)
+            seen.add(val)
+    if len(ordered) <= cap:
+        return sorted(ordered)
+    return ordered[-cap:]
+
+
 def _fernet() -> Fernet:
     key = os.getenv("PLAID_STATE_KEY", "")
     if not key:
         raise PlaidError("state_decryption_failed", "PLAID_STATE_KEY is not configured")
-    # Accept a normal secret as well as Fernet's urlsafe base64 form.  This
-    # makes deployment secrets less error prone without weakening encryption.
     try:
         return Fernet(key.encode())
     except (ValueError, TypeError):
         derived = base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest())
         return Fernet(derived)
+
+
+def _read_state_cells(worksheet: Any) -> str:
+    if not hasattr(worksheet, "get_values"):
+        return str(worksheet.get_value(STATE_CELL) or "").strip()
+    end_cell = f"A{STATE_MAX_CHUNKS + 1}"
+    try:
+        cells = worksheet.get_values(
+            "A2",
+            end_cell,
+            include_tailing_empty=False,
+            value_render=pygsheets.ValueRenderOption.UNFORMATTED_VALUE,
+        )
+    except TypeError:
+        cells = worksheet.get_values("A2", end_cell, include_tailing_empty=False)
+    chunks: list[str] = []
+    for row in cells:
+        if not row or not row[0]:
+            break
+        chunks.append(str(row[0]))
+    return "".join(chunks).strip()
+
+
+def _write_state_cells(worksheet: Any, rows: list[list[str]]) -> None:
+    try:
+        worksheet.update_values(STATE_CELL, rows, extend=True, parse=False)
+    except TypeError:
+        worksheet.update_values(STATE_CELL, rows)
 
 
 class SheetStateStore:
@@ -75,10 +176,15 @@ class SheetStateStore:
         try:
             return self.spreadsheet.worksheet_by_title(title=STATE_SHEET_TITLE)
         except Exception:
-            ws = self.spreadsheet.add_worksheet(STATE_SHEET_TITLE, rows=10, cols=2)
-            ws.update_values("A1", [["Encrypted Plaid state - do not edit"]])
-            # pygsheets exposes this on Worksheet in supported versions.  It is
-            # best-effort to retain compatibility with old local installations.
+            ws = self.spreadsheet.add_worksheet(
+                STATE_SHEET_TITLE, rows=STATE_WORKSHEET_ROWS, cols=2
+            )
+            try:
+                ws.update_values(
+                    "A1", [["Encrypted Plaid state - do not edit"]], parse=False
+                )
+            except TypeError:
+                ws.update_values("A1", [["Encrypted Plaid state - do not edit"]])
             try:
                 ws.hidden = True
             except Exception:
@@ -88,21 +194,12 @@ class SheetStateStore:
     def load(self) -> dict[str, Any]:
         try:
             worksheet = self._worksheet()
-            if hasattr(worksheet, "get_values"):
-                cells = worksheet.get_values(
-                    "A2", f"A{STATE_MAX_CHUNKS + 1}", include_tailing_empty=False
-                )
-                chunks = []
-                for row in cells:
-                    if not row or not row[0]:
-                        break
-                    chunks.append(str(row[0]))
-                raw = "".join(chunks).strip()
-            else:  # Small test doubles and old pygsheets versions.
-                raw = str(worksheet.get_value(STATE_CELL) or "").strip()
+            raw = _read_state_cells(worksheet)
             if not raw:
-                return {"version": 1, "items": {}}
+                return {"version": 1, "revision": 0, "items": {}}
             data = _fernet().decrypt(raw.encode())
+            if data.startswith(_COMPRESSED_STATE_PREFIX):
+                data = zlib.decompress(data[1:])
             value = json.loads(data.decode())
             if not isinstance(value, dict) or not isinstance(
                 value.get("items", {}), dict
@@ -121,11 +218,10 @@ class SheetStateStore:
             ) from exc
 
     def save(self, state: dict[str, Any]) -> None:
-        encrypted = (
-            _fernet()
-            .encrypt(json.dumps(state, separators=(",", ":")).encode())
-            .decode()
-        )
+        state["revision"] = int(state.get("revision", 0)) + 1
+        raw_json = json.dumps(state, separators=(",", ":")).encode()
+        compressed = _COMPRESSED_STATE_PREFIX + zlib.compress(raw_json, level=6)
+        encrypted = _fernet().encrypt(compressed).decode()
         chunks = [
             encrypted[offset : offset + STATE_MAX_CHUNK_SIZE]
             for offset in range(0, len(encrypted), STATE_MAX_CHUNK_SIZE)
@@ -134,12 +230,37 @@ class SheetStateStore:
             raise PlaidError(
                 "state_decryption_failed", "Plaid state is too large to store"
             )
-        # Clear every remaining state cell so a later, smaller save cannot leave
-        # encrypted fragments that a future read might accidentally consume.
-        self._worksheet().update_values(
-            STATE_CELL,
-            [[chunk] for chunk in chunks] + [[""]] * (STATE_MAX_CHUNKS - len(chunks)),
+        rows = [[chunk] for chunk in chunks] + [[""]] * (STATE_MAX_CHUNKS - len(chunks))
+        _write_state_cells(self._worksheet(), rows)
+
+    def update(self, mutator_fn: Callable[[dict[str, Any]], T]) -> T:
+        """Reload latest state, apply mutator in place, persist, and return result."""
+        state = self.load()
+        result = mutator_fn(state)
+        self.save(state)
+        return result
+
+
+def _classify_plaid_error(code: str, message: str, request_id: str) -> PlaidError:
+    if code == "NO_ACCOUNTS":
+        return PlaidError(
+            "account_access_required",
+            "Plaid can no longer access this connection's accounts. "
+            "Open Manage Plaid connections, reconnect, and select the "
+            "original accounts to restore access.",
+            request_id=request_id,
+            plaid_error_code=code,
         )
+    if code in {"ITEM_LOGIN_REQUIRED", "ITEM_LOCKED", "ITEM_NOT_SUPPORTED"}:
+        return PlaidError(
+            "reauthentication_required",
+            "A Plaid connection needs to be reauthenticated",
+            request_id=request_id,
+            plaid_error_code=code,
+        )
+    return PlaidError(
+        "sync_failed", message, request_id=request_id, plaid_error_code=code
+    )
 
 
 class PlaidClient:
@@ -155,41 +276,37 @@ class PlaidClient:
                 "sync_failed", "PLAID_ENV must be sandbox, development, or production"
             )
         self.base_url: str = base_url
+        self.session: requests.Session = requests.Session()
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        payload = {
-            "client_id": os.getenv("PLAID_CLIENT_ID", ""),
-            "secret": os.getenv("PLAID_SECRET", ""),
-            **body,
-        }
-        try:
-            response = requests.post(self.base_url + path, json=payload, timeout=45)
-        except requests.RequestException as exc:
-            logger.warning(
-                "Plaid request failed endpoint=%s exception=%s message=%r",
-                path,
-                type(exc).__name__,
-                _safe_error_message(exc, payload),
-            )
-            raise PlaidError("sync_failed", "Plaid request failed") from exc
+    def _parse_response(
+        self, path: str, response: requests.Response, payload: dict[str, Any]
+    ) -> tuple[Optional[dict[str, Any]], Optional[PlaidError], bool]:
         try:
             data = response.json()
-        except ValueError as exc:
+        except ValueError:
             logger.warning(
                 "Plaid invalid JSON endpoint=%s http_status=%s",
                 path,
                 response.status_code,
             )
-            raise PlaidError(
-                "sync_failed", "Plaid returned an invalid response"
-            ) from exc
+            retryable = response.status_code in _RETRYABLE_HTTP_STATUSES
+            return (
+                None,
+                PlaidError("sync_failed", "Plaid returned an invalid response"),
+                retryable,
+            )
         if not isinstance(data, dict):
             logger.warning(
                 "Plaid invalid response shape endpoint=%s http_status=%s",
                 path,
                 response.status_code,
             )
-            raise PlaidError("sync_failed", "Plaid returned an invalid response")
+            retryable = response.status_code in _RETRYABLE_HTTP_STATUSES
+            return (
+                None,
+                PlaidError("sync_failed", "Plaid returned an invalid response"),
+                retryable,
+            )
         if not response.ok:
             code = str(data.get("error_code", "sync_failed"))
             request_id = str(data.get("request_id") or "")
@@ -206,22 +323,47 @@ class PlaidClient:
                 request_id[:100],
                 message,
             )
-            if code == "NO_ACCOUNTS":
-                raise PlaidError(
-                    "account_access_required",
-                    "Plaid can no longer access this connection's accounts. "
-                    "Open Manage Plaid connections, reconnect, and select the "
-                    "original accounts to restore access.",
-                    request_id=request_id,
+            retryable = (
+                response.status_code in _RETRYABLE_HTTP_STATUSES
+                or code in _RETRYABLE_PLAID_CODES
+            )
+            return None, _classify_plaid_error(code, message, request_id), retryable
+        return data, None, False
+
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "client_id": os.getenv("PLAID_CLIENT_ID", ""),
+            "secret": os.getenv("PLAID_SECRET", ""),
+            **body,
+        }
+        last_error: Optional[PlaidError] = None
+        for attempt in range(MAX_POST_ATTEMPTS):
+            try:
+                response = self.session.post(
+                    self.base_url + path, json=payload, timeout=45
                 )
-            if code in {"ITEM_LOGIN_REQUIRED", "ITEM_LOCKED", "ITEM_NOT_SUPPORTED"}:
-                raise PlaidError(
-                    "reauthentication_required",
-                    "A Plaid connection needs to be reauthenticated",
-                    request_id=request_id,
+            except requests.RequestException as exc:
+                logger.warning(
+                    "Plaid request failed endpoint=%s exception=%s message=%r",
+                    path,
+                    type(exc).__name__,
+                    _safe_error_message(exc, payload),
                 )
-            raise PlaidError("sync_failed", message, request_id=request_id)
-        return data
+                last_error = PlaidError("sync_failed", "Plaid request failed")
+                if attempt < MAX_POST_ATTEMPTS - 1:
+                    time.sleep(POST_RETRY_DELAYS[attempt])
+                    continue
+                raise last_error from exc
+
+            data, error, retryable = self._parse_response(path, response, payload)
+            if error is None and data is not None:
+                return data
+            last_error = error or PlaidError("sync_failed", "Plaid request failed")
+            if retryable and attempt < MAX_POST_ATTEMPTS - 1:
+                time.sleep(POST_RETRY_DELAYS[attempt])
+                continue
+            raise last_error
+        raise last_error or PlaidError("sync_failed", "Plaid request failed")
 
     def create_link_token(
         self, *, update_access_token: Optional[str] = None
@@ -246,25 +388,58 @@ class PlaidClient:
     def exchange_public_token(self, public_token: str) -> dict[str, Any]:
         return self._post("/item/public_token/exchange", {"public_token": public_token})
 
-    def sync(
-        self, access_token: str, cursor: str = ""
+    def _sync_once(
+        self, access_token: str, initial_cursor: str
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str]:
         added: list[dict[str, Any]] = []
         modified: list[dict[str, Any]] = []
         removed: list[dict[str, Any]] = []
-        has_more = True
-        next_cursor = cursor
-        while has_more:
+        current_cursor = initial_cursor
+        for _ in range(MAX_SYNC_PAGES):
             data = self._post(
                 "/transactions/sync",
-                {"access_token": access_token, "cursor": next_cursor, "count": 500},
+                {"access_token": access_token, "cursor": current_cursor, "count": 500},
             )
             added.extend(data.get("added", []))
             modified.extend(data.get("modified", []))
             removed.extend(data.get("removed", []))
-            next_cursor = str(data.get("next_cursor", ""))
+            next_cursor = str(data.get("next_cursor") or "")
             has_more = bool(data.get("has_more"))
-        return added, modified, removed, next_cursor
+            if has_more:
+                if not next_cursor or next_cursor == current_cursor:
+                    raise PlaidError(
+                        "sync_failed", "Plaid sync pagination stalled on cursor"
+                    )
+                current_cursor = next_cursor
+                continue
+            if not next_cursor and initial_cursor:
+                raise PlaidError(
+                    "sync_failed", "Plaid sync returned an empty next_cursor"
+                )
+            return added, modified, removed, next_cursor
+        raise PlaidError("sync_failed", "Plaid sync exceeded maximum page limit")
+
+    def sync(
+        self, access_token: str, cursor: str = ""
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str]:
+        for restart in range(MAX_SYNC_RESTARTS):
+            try:
+                return self._sync_once(access_token, cursor)
+            except PlaidError as exc:
+                if (
+                    exc.plaid_error_code
+                    == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+                    and restart < MAX_SYNC_RESTARTS - 1
+                ):
+                    logger.warning(
+                        "Plaid sync mutated during pagination; restarting from "
+                        "initial cursor (attempt %d/%d)",
+                        restart + 2,
+                        MAX_SYNC_RESTARTS,
+                    )
+                    continue
+                raise
+        raise PlaidError("sync_failed", "Plaid sync failed after pagination restarts")
 
     def transactions(
         self, access_token: str, start_date: str, end_date: str
@@ -272,7 +447,7 @@ class PlaidClient:
         """Fetch a bounded historical window without changing a sync cursor."""
         transactions: list[dict[str, Any]] = []
         offset = 0
-        while True:
+        for _ in range(MAX_TRANSACTIONS_PAGES):
             data = self._post(
                 "/transactions/get",
                 {
@@ -283,10 +458,15 @@ class PlaidClient:
                 },
             )
             page = data.get("transactions", [])
+            if not page:
+                return transactions
             transactions.extend(page)
             offset += len(page)
             if offset >= int(data.get("total_transactions", len(transactions))):
                 return transactions
+        raise PlaidError(
+            "sync_failed", "Plaid transactions fetch exceeded maximum page limit"
+        )
 
     def accounts(self, access_token: str) -> list[dict[str, Any]]:
         return self._post("/accounts/get", {"access_token": access_token}).get(
@@ -299,24 +479,71 @@ class PlaidClient:
 
 
 def _account_name(account: dict[str, Any], item: dict[str, Any]) -> str:
+    """Resolve an account display name from a Plaid /accounts/get account object."""
     mappings = item.get("account_mappings", {})
+    account_id = str(account.get("account_id", ""))
     return str(
         mappings.get(
-            account["account_id"],
+            account_id,
             account.get("name") or account.get("official_name") or "Unknown Account",
         )
     )
 
 
+def _transaction_account_name(transaction: dict[str, Any], item: dict[str, Any]) -> str:
+    """Resolve an account name for a Plaid transaction without using txn['name']."""
+    mappings = item.get("account_mappings", {})
+    account_id = str(transaction.get("account_id", ""))
+    mapped = mappings.get(account_id)
+    if mapped:
+        return str(mapped)
+    return "Unknown Account"
+
+
+def _parse_amount(value: Any) -> float:
+    """Safely parse numeric or currency-formatted Amount strings."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = str(value).strip().replace("$", "").replace(",", "")
+    if not cleaned:
+        return 0.0
+    parsed = pd.to_numeric(cleaned, errors="coerce")
+    if pd.isna(parsed):
+        return 0.0
+    return float(parsed)
+
+
+def _resolve_plaid_category(personal_finance_category: Mapping[str, Any]) -> str:
+    """Resolve category using Plaid detailed category first, then primary."""
+    detailed = str(personal_finance_category.get("detailed", "") or "").upper()
+    if detailed in PLAID_DETAILED_CATEGORY_MAP:
+        return PLAID_DETAILED_CATEGORY_MAP[detailed]
+    if detailed.startswith("TRANSFER_OUT"):
+        return "Transferout"
+    if detailed.startswith("LOAN_PAYMENTS"):
+        return "Loan Payment"
+    primary = str(personal_finance_category.get("primary", "") or "")
+    return primary or "Uncategorized"
+
+
+def extract_superseded_pending_ids(
+    transactions: Iterable[dict[str, Any]],
+) -> set[str]:
+    """Return plaid:<id> keys for pending transactions superseded by posted rows."""
+    superseded: set[str] = set()
+    for txn in transactions:
+        pending_id = str(txn.get("pending_transaction_id") or "").strip()
+        if pending_id:
+            superseded.add("plaid:" + pending_id)
+    return superseded
+
+
 def _is_toyota_payment_debit(
     transaction: dict[str, Any], item: Optional[dict[str, Any]] = None
 ) -> bool:
-    """Keep StarOne's misclassified outbound Toyota payment as spending.
-
-    Plaid has reported this recurring ACH debit as ``TRANSFER_IN``. Match the
-    stable descriptor and require Plaid's outbound (positive) amount, except
-    for the explicitly confirmed account/amount sign correction in config.
-    """
+    """Keep StarOne's misclassified outbound Toyota payment as spending."""
     descriptions = [
         str(description or "").upper()
         for description in (transaction.get("merchant_name"), transaction.get("name"))
@@ -328,9 +555,14 @@ def _is_toyota_payment_debit(
         amount = float(transaction.get("amount", 0))
     except (TypeError, ValueError):
         return False
-    confirmed_amount = getattr(
-        config.GLOBAL, "PLAID_TOYOTA_DEBIT_SIGN_CORRECTIONS", {}
-    ).get(_account_name(transaction, item or {}))
+    raw_corrections = getattr(config.GLOBAL, "PLAID_TOYOTA_DEBIT_SIGN_CORRECTIONS", {})
+    corrections = {
+        remote._Normalize(str(k)).lower(): float(v) for k, v in raw_corrections.items()
+    }
+    account_key = remote._Normalize(
+        _transaction_account_name(transaction, item or {})
+    ).lower()
+    confirmed_amount = corrections.get(account_key)
     confirmed_sign_error = (
         confirmed_amount is not None
         and amount == -confirmed_amount
@@ -349,21 +581,19 @@ def transaction_frame(
 ) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     selected = set(item.get("selected_account_ids", []))
+    exclude_pending = _exclude_pending_enabled()
     for txn in transactions:
         if selected and txn.get("account_id") not in selected:
             continue
+        if exclude_pending and bool(txn.get("pending")):
+            continue
         personal_finance_category = txn.get("personal_finance_category") or {}
         is_toyota_payment = _is_toyota_payment_debit(txn, item)
-        # Plaid's transfer-in classification describes money arriving in the
-        # account, not spending. Filter it before merchant category rules can
-        # relabel an otherwise generic description (for example, as travel).
         if (
             str(personal_finance_category.get("primary", "")).upper() == "TRANSFER_IN"
             and not is_toyota_payment
         ):
             continue
-        # Plaid positive amount is money leaving the account; this project uses
-        # negative values for spend, matching the established Empower output.
         amount = -float(txn.get("amount", 0))
         if is_toyota_payment:
             amount = -abs(amount)
@@ -375,7 +605,7 @@ def transaction_frame(
         category = (
             "Transportation"
             if is_toyota_payment
-            else personal_finance_category.get("primary") or "Uncategorized"
+            else _resolve_plaid_category(personal_finance_category)
         )
         rows.append(
             {
@@ -383,7 +613,7 @@ def transaction_frame(
                 "Merchant": merchant,
                 "Amount": amount,
                 "Category": category,
-                "Account": _account_name(txn, item),
+                "Account": _transaction_account_name(txn, item),
                 "ID": "plaid:" + str(txn.get("transaction_id", "")),
                 "Description": txn.get("name") or merchant,
             }
@@ -400,7 +630,7 @@ def overlap_fingerprint(row: pd.Series) -> str:
         [
             remote._Normalize(str(row.get("Account", ""))).lower(),
             str(row.get("Date", "")),
-            f"{float(row.get('Amount', 0)):.2f}",
+            f"{_parse_amount(row.get('Amount', 0)):.2f}",
             remote._NormalizeMerchant(merchant_or_description).lower(),
         ]
     )
@@ -413,7 +643,7 @@ def _overlap_components(row: pd.Series) -> tuple[str, float, str]:
     canonical_account = aliases.get(account, account)
     return (
         remote._Normalize(canonical_account).lower(),
-        round(float(row.get("Amount", 0)), 2),
+        round(_parse_amount(row.get("Amount", 0)), 2),
         _overlap_merchant(row),
     )
 
@@ -467,9 +697,6 @@ def _tolerant_overlap_pairs(
         for old_index, old_date, old_merchant in buckets.get((account, amount), []):
             date_delta = abs((row["_overlap_date"] - old_date).days)
             merchant_matches = _merchants_overlap(merchant, old_merchant)
-            # A fuzzy provider-label match is only safe across an adjacent
-            # posting date; exact labels retain the established three-day
-            # window for pending/posted timing differences.
             allowed_date_delta = max_date_delta_days if merchant == old_merchant else 1
             if date_delta <= allowed_date_delta and merchant_matches:
                 possible.append((date_delta, new_index, old_index))
@@ -479,14 +706,7 @@ def _tolerant_overlap_pairs(
 def tolerant_overlap_matches(
     existing: pd.DataFrame, candidate: pd.DataFrame, max_date_delta_days: int = 3
 ) -> list[tuple[Hashable, Hashable]]:
-    """Match initial-import rows to existing history, once each.
-
-    Empower and Plaid can assign adjacent posting dates to the same settled
-    card transaction.  The match includes a configured historical account
-    alias, amount, a small date window, and conservative merchant comparison.
-    Each row is consumed at most once so repeated same-value purchases remain.
-    """
-
+    """Match initial-import rows to existing history, once each."""
     matched_new: set[Hashable] = set()
     matched_old: set[Hashable] = set()
     matches: list[tuple[Hashable, Hashable]] = []
@@ -506,8 +726,6 @@ def reconciliation_details(
 ) -> dict[str, Any]:
     """Return stable row indexes and counts for an initial-import review."""
     matches = tolerant_overlap_matches(existing, candidate)
-    # A candidate with more than one otherwise-valid historical row deserves
-    # review, even though the one-to-one matcher chooses the nearest row.
     possible_counts: dict[Hashable, int] = {}
     for _, candidate_index, _ in _tolerant_overlap_pairs(existing, candidate):
         possible_counts[candidate_index] = possible_counts.get(candidate_index, 0) + 1
@@ -538,6 +756,32 @@ def reconcile(existing: pd.DataFrame, candidate: pd.DataFrame) -> dict[str, int]
     return reconciliation_details(existing, candidate)["summary"]
 
 
+def _filter_incremental_additions(
+    result: pd.DataFrame, additions: pd.DataFrame
+) -> pd.DataFrame:
+    existing_ids = result["ID"].astype(str)
+    existing_plaid_ids = set(existing_ids[existing_ids.str.startswith("plaid:")])
+    add_ids = additions["ID"].astype(str)
+    additions = additions[
+        ~(add_ids.str.startswith("plaid:") & add_ids.isin(existing_plaid_ids))
+    ]
+    if additions.empty:
+        return additions
+
+    legacy_rows = result.loc[~existing_ids.str.startswith("plaid:")]
+    if legacy_rows.empty:
+        return additions
+
+    addition_dates = set(additions["Date"].astype(str))
+    relevant_legacy = legacy_rows.loc[
+        legacy_rows["Date"].astype(str).isin(addition_dates)
+    ]
+    if relevant_legacy.empty:
+        return additions
+    current_fps = set(relevant_legacy.apply(overlap_fingerprint, axis=1))
+    return additions[~additions.apply(overlap_fingerprint, axis=1).isin(current_fps)]
+
+
 def merge_transactions(
     existing: pd.DataFrame,
     additions: pd.DataFrame,
@@ -545,45 +789,34 @@ def merge_transactions(
     removed_ids: set[str],
     *,
     initial_import: bool = False,
+    superseded_pending_ids: Optional[set[str]] = None,
 ) -> pd.DataFrame:
+    effective_removed = removed_ids | (superseded_pending_ids or set())
     result = existing.copy()
     if "ID" in result:
-        result = result[~result["ID"].isin(removed_ids | modified_ids)]
-    if not additions.empty:
-        # Plaid transaction IDs are stable across sync retries.  Deduplicate
-        # those retries by ID before applying the source-overlap rules, while
-        # leaving distinct Plaid purchases with the same visible details alone.
-        addition_ids = additions["ID"].astype(str)
-        plaid_additions = addition_ids.str.startswith("plaid:")
-        additions = additions.loc[
-            ~(plaid_additions & addition_ids.duplicated(keep="first"))
+        result = result[
+            ~result["ID"].astype(str).isin(effective_removed | modified_ids)
         ]
-        if initial_import:
-            matched_additions = {
-                addition_index
-                for _, addition_index in tolerant_overlap_matches(result, additions)
-            }
-            additions = additions.drop(index=list(matched_additions))
-        else:
-            existing_ids = result["ID"].astype(str)
-            existing_plaid_ids = set(
-                existing_ids[existing_ids.str.startswith("plaid:")]
-            )
-            additions = additions[
-                ~(
-                    additions["ID"].astype(str).str.startswith("plaid:")
-                    & additions["ID"].astype(str).isin(existing_plaid_ids)
-                )
+    if not additions.empty:
+        addition_ids = additions["ID"].astype(str)
+        # Strip rows that were added and removed (or superseded) within the same sync.
+        additions = additions.loc[~addition_ids.isin(effective_removed)]
+        if not additions.empty:
+            addition_ids = additions["ID"].astype(str)
+            plaid_additions = addition_ids.str.startswith("plaid:")
+            # Keep last so modified rows appended after added rows win.
+            additions = additions.loc[
+                ~(plaid_additions & addition_ids.duplicated(keep="last"))
             ]
-
-            # Keep the old content-based suppression only for pre-Plaid
-            # history.  Applying it to existing Plaid rows loses separate,
-            # same-day purchases that happen to share their visible fields.
-            legacy_rows = result.loc[~existing_ids.str.startswith("plaid:")]
-            current_fps = set(legacy_rows.apply(overlap_fingerprint, axis=1))
-            additions = additions[
-                ~additions.apply(overlap_fingerprint, axis=1).isin(current_fps)
-            ]
+        if not additions.empty:
+            if initial_import:
+                matched_additions = {
+                    addition_index
+                    for _, addition_index in tolerant_overlap_matches(result, additions)
+                }
+                additions = additions.drop(index=list(matched_additions))
+            else:
+                additions = _filter_incremental_additions(result, additions)
         if not additions.empty:
             if result.empty:
                 result = additions.reset_index(drop=True)

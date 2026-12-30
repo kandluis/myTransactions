@@ -3,16 +3,16 @@ from dataclasses import dataclass
 
 
 def ConstructArgumentParser() -> argparse.ArgumentParser:
-    """Constructs the argument parser for the script."""
+    """Constructs the argument parser for the scraper CLI."""
     parser = argparse.ArgumentParser(
-        description="Scrape mint for transaction data and upload to " "visualization."
+        description="Scrape transaction and account data and sync to Google Sheets."
     )
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument(
         "--types",
         type=str,
-        help='One of "all", "transactions", or "accounts" to specify what to ' "scrape",
+        help='One of "all", "transactions", or "accounts" to specify what to scrape',
         default="all",
     )
     return parser
@@ -26,53 +26,32 @@ class ScraperError(Exception):
 
 @dataclass
 class ScraperOptions:
-    """Options on how to scrape Personal Capital.
+    """Options controlling a scraper run.
 
     Properties:
-      show_browser: bool, property specifying whether to show the brownser
-      when logging into PC.
-      scrape_transactions: bool. If true, we scrape txns. Default true.
-      scrape_accounts: bool, if true, we scrape account data. Default true.
+      dry_run: When true, run reads without writing data to Google Sheets.
+      scrape_transactions: When true, sync transaction data.
+      scrape_accounts: When true, sync account balances.
+      debug: When true, dump local CSV debug copies.
     """
 
-    # When true, do all read operations but don't write data to sheets.
-    dry_run: bool
-    # When true, scrape txn data from Personal Capital.
-    scrape_transactions: bool
-    # When true, scrape account data from Personal Capital.
-    scrape_accounts: bool
-    # When true, dump copy of txns locally.
-    debug: bool
-
-    def __init__(self) -> None:
-        """Initialize an options object. Options are the defaults."""
-        self.dry_run = False
-        self.scrape_accounts = True
-        self.scrape_transactions = True
-        self.debug = False
+    dry_run: bool = False
+    scrape_transactions: bool = True
+    scrape_accounts: bool = True
+    debug: bool = False
 
     @classmethod
     def fromArgsAndEnv(cls, args: argparse.Namespace) -> "ScraperOptions":
-        """Initializes an options object from the given commandline
-        arguments and environment variables.
-
-        Args:
-          args: The parsed arguments from the commandline from which to construct
-          these options.
-
-        Env:
-          Reads environment variables.
-        """
+        """Initializes an options object from parsed CLI arguments."""
         types = args.types
         if types.lower() not in ["all", "accounts", "transactions"]:
             raise ScraperError("Type %s is not valid." % (types))
 
-        options = ScraperOptions()
-        options.dry_run = args.dry_run
-        options.debug = args.debug
-        options.scrape_transactions = (
-            types.lower() == "all" or types.lower() == "transactions"
+        return cls(
+            dry_run=args.dry_run,
+            debug=args.debug,
+            scrape_transactions=(
+                types.lower() == "all" or types.lower() == "transactions"
+            ),
+            scrape_accounts=types.lower() == "all" or types.lower() == "accounts",
         )
-        options.scrape_accounts = types.lower() == "all" or types.lower() == "accounts"
-
-        return options

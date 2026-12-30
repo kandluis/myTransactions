@@ -25,7 +25,7 @@ def test_api_failure_logs_diagnostics_without_request_secrets(
         "error_message": "Failed private-secret private-access private-cursor\nretry",
         "unrelated_sensitive_field": "private-body",
     }
-    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+    mocker.patch.object(plaid_source.requests.Session, "post", return_value=response)
 
     with pytest.raises(plaid_source.PlaidError) as exc:
         plaid_source.PlaidClient()._post(
@@ -52,7 +52,7 @@ def test_invalid_response_logs_endpoint_and_status(mocker, caplog, invalid_json)
         )
     else:
         response.json.return_value = ["sensitive-body"]
-    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+    mocker.patch.object(plaid_source.requests.Session, "post", return_value=response)
 
     with pytest.raises(plaid_source.PlaidError, match="invalid response"):
         plaid_source.PlaidClient()._post("/accounts/get", {})
@@ -63,8 +63,9 @@ def test_invalid_response_logs_endpoint_and_status(mocker, caplog, invalid_json)
 
 
 def test_transport_failure_logs_exception_class_without_request_details(mocker, caplog):
+    mocker.patch.object(plaid_source.time, "sleep")
     mocker.patch.object(
-        plaid_source.requests,
+        plaid_source.requests.Session,
         "post",
         side_effect=plaid_source.requests.Timeout("connect timed out private-access"),
     )
@@ -80,7 +81,7 @@ def test_transport_failure_logs_exception_class_without_request_details(mocker, 
 def test_successful_plaid_request_is_quiet(mocker, caplog):
     response = mocker.Mock(ok=True)
     response.json.return_value = {"accounts": []}
-    mocker.patch.object(plaid_source.requests, "post", return_value=response)
+    mocker.patch.object(plaid_source.requests.Session, "post", return_value=response)
     with caplog.at_level("INFO", logger="plaid_source"):
         assert plaid_source.PlaidClient().accounts("private-access") == []
     assert not caplog.records
@@ -109,19 +110,25 @@ def test_link_update_restores_account_selection_without_reinitializing_products(
 
 
 class FakeWorksheet:
-    def __init__(self):
+    def __init__(self, rows=0, cols=0):
         self.values = {}
         self.hidden = False
+        self.rows = rows
+        self.cols = cols
+        self.last_update_kwargs = {}
+        self.last_get_kwargs = {}
 
     def get_value(self, cell):
         return self.values.get(cell, "")
 
-    def update_values(self, cell, values):
+    def update_values(self, cell, values, **kwargs):
+        self.last_update_kwargs = kwargs
         start_row = int(cell[1:])
         for offset, value in enumerate(values):
             self.values[f"A{start_row + offset}"] = value[0]
 
-    def get_values(self, start, end, include_tailing_empty=False):
+    def get_values(self, start, end, include_tailing_empty=False, **kwargs):
+        self.last_get_kwargs = kwargs
         start_row = int(start[1:])
         end_row = int(end[1:])
         return [
@@ -133,6 +140,7 @@ class FakeSheet:
     def __init__(self):
         self.ws = FakeWorksheet()
         self.exists = False
+        self.created_dimensions = None
 
     def worksheet_by_title(self, title):
         if not self.exists:
@@ -141,6 +149,9 @@ class FakeSheet:
 
     def add_worksheet(self, title, rows, cols):
         self.exists = True
+        self.created_dimensions = (rows, cols)
+        self.ws.rows = rows
+        self.ws.cols = cols
         return self.ws
 
 
@@ -157,24 +168,32 @@ def test_state_is_encrypted_and_round_trips(monkeypatch):
 
 
 def test_large_state_is_split_across_encrypted_cells(monkeypatch):
+    import os
+
     monkeypatch.setenv("PLAID_STATE_KEY", "a test state key")
     sheet = FakeSheet()
     store = plaid_source.SheetStateStore(sheet)
-    payload = "x" * (plaid_source.STATE_MAX_CHUNK_SIZE * 2)
+    # Incompressible payload so compressed ciphertext still spans multiple chunks.
+    payload = os.urandom(plaid_source.STATE_MAX_CHUNK_SIZE).hex()
 
     store.save({"version": 1, "items": {"item": {"pending": payload}}})
 
+    assert sheet.created_dimensions == (plaid_source.STATE_WORKSHEET_ROWS, 2)
+    assert sheet.ws.last_update_kwargs == {"extend": True, "parse": False}
     assert sheet.ws.values["A3"]
     assert store.load()["items"]["item"]["pending"] == payload
 
 
 def test_smaller_state_clears_stale_encrypted_chunks(monkeypatch):
+    import os
+
     monkeypatch.setenv("PLAID_STATE_KEY", "a test state key")
     sheet = FakeSheet()
     store = plaid_source.SheetStateStore(sheet)
-    large_payload = "x" * (plaid_source.STATE_MAX_CHUNK_SIZE * 2)
+    large_payload = os.urandom(plaid_source.STATE_MAX_CHUNK_SIZE).hex()
 
     store.save({"version": 1, "items": {"item": {"pending": large_payload}}})
+    assert sheet.ws.values["A3"]
     store.save({"version": 1, "items": {"item": {"status": "active"}}})
 
     assert sheet.ws.values["A3"] == ""
@@ -303,7 +322,7 @@ def test_normal_merge_deduplicates_retried_plaid_ids():
     merged = plaid_source.merge_transactions(existing, additions, set(), set())
 
     assert merged["ID"].tolist() == ["plaid:existing", "plaid:retry"]
-    assert merged.loc[1, "Description"] == "Book Store"
+    assert merged.loc[1, "Description"] == "Book Store retry"
 
 
 def test_plaid_transaction_frame_filters_amex_autopay_payment():
@@ -698,3 +717,353 @@ def test_initial_merge_uses_historical_account_alias_and_merchant_variant():
         existing, incoming, set(), set(), initial_import=True
     )
     assert merged["ID"].tolist() == ["legacy"]
+
+
+def test_state_store_reads_legacy_uncompressed_fernet_blob(monkeypatch):
+    import json
+
+    monkeypatch.setenv("PLAID_STATE_KEY", "legacy key")
+    sheet = FakeSheet()
+    store = plaid_source.SheetStateStore(sheet)
+    legacy_payload = {"version": 1, "items": {"old": {"access_token": "tok"}}}
+    encrypted_legacy = (
+        plaid_source._fernet().encrypt(json.dumps(legacy_payload).encode()).decode()
+    )
+    ws = store._worksheet()
+    ws.values[plaid_source.STATE_CELL] = encrypted_legacy
+
+    loaded = store.load()
+    assert loaded["items"]["old"]["access_token"] == "tok"
+    assert sheet.ws.last_get_kwargs["value_render"] == (
+        plaid_source.pygsheets.ValueRenderOption.UNFORMATTED_VALUE
+    )
+
+
+def test_state_store_update_reloads_merges_and_bumps_revision(monkeypatch):
+    monkeypatch.setenv("PLAID_STATE_KEY", "rev key")
+    sheet = FakeSheet()
+    store = plaid_source.SheetStateStore(sheet)
+    store.save({"version": 1, "items": {"a": {"cursor": "1"}}})
+    assert store.load()["revision"] == 1
+
+    returned = store.update(lambda st: st["items"].setdefault("b", {"cursor": "2"}))
+    assert returned == {"cursor": "2"}
+    latest = store.load()
+    assert latest["revision"] == 2
+    assert set(latest["items"]) == {"a", "b"}
+
+
+def test_bound_imported_transaction_ids_caps_size():
+    prior = [f"plaid:{i:04d}" for i in range(10)]
+    bounded = plaid_source.bound_imported_transaction_ids(
+        prior, ["plaid:0010", "plaid:0011"], ["plaid:0000"], limit=5
+    )
+    assert len(bounded) == 5
+    assert bounded[-2:] == ["plaid:0010", "plaid:0011"]
+    assert "plaid:0000" not in bounded
+
+
+def test_plaid_client_retries_transient_429_and_product_not_ready(mocker):
+    sleep = mocker.patch.object(plaid_source.time, "sleep")
+    r_429 = mocker.Mock(ok=False, status_code=429)
+    r_429.json.return_value = {
+        "error_code": "RATE_LIMIT_EXCEEDED",
+        "error_message": "slow down",
+    }
+    r_pnr = mocker.Mock(ok=False, status_code=400)
+    r_pnr.json.return_value = {
+        "error_code": "PRODUCT_NOT_READY",
+        "error_message": "not ready",
+    }
+    r_ok = mocker.Mock(ok=True, status_code=200)
+    r_ok.json.return_value = {"accounts": [{"account_id": "a1"}]}
+    post = mocker.patch.object(
+        plaid_source.requests.Session, "post", side_effect=[r_429, r_pnr, r_ok]
+    )
+
+    accounts = plaid_source.PlaidClient().accounts("tok")
+
+    assert accounts == [{"account_id": "a1"}]
+    assert post.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_plaid_sync_restarts_from_initial_cursor_on_mutation_during_pagination(mocker):
+    client = plaid_source.PlaidClient()
+    mutation_err = plaid_source.PlaidError(
+        "sync_failed",
+        "mutated",
+        plaid_error_code="TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION",
+    )
+    post = mocker.patch.object(
+        client,
+        "_post",
+        side_effect=[
+            {
+                "added": [{"transaction_id": "partial"}],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "mid-cursor",
+                "has_more": True,
+            },
+            mutation_err,
+            {
+                "added": [{"transaction_id": "fresh"}],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "final-cursor",
+                "has_more": False,
+            },
+        ],
+    )
+
+    added, modified, removed, cursor = client.sync("tok", "initial-cursor")
+
+    assert [t["transaction_id"] for t in added] == ["fresh"]
+    assert cursor == "final-cursor"
+    assert post.call_args_list[0].args[1]["cursor"] == "initial-cursor"
+    assert post.call_args_list[2].args[1]["cursor"] == "initial-cursor"
+
+
+def test_plaid_sync_guards_stalled_or_empty_cursor(mocker):
+    client = plaid_source.PlaidClient()
+    mocker.patch.object(
+        client,
+        "_post",
+        return_value={
+            "added": [],
+            "modified": [],
+            "removed": [],
+            "next_cursor": "same-cursor",
+            "has_more": True,
+        },
+    )
+    with pytest.raises(plaid_source.PlaidError, match="stalled"):
+        client.sync("tok", "same-cursor")
+
+    mocker.patch.object(
+        client,
+        "_post",
+        return_value={
+            "added": [],
+            "modified": [],
+            "removed": [],
+            "next_cursor": "",
+            "has_more": False,
+        },
+    )
+    with pytest.raises(plaid_source.PlaidError, match="empty next_cursor"):
+        client.sync("tok", "existing-cursor")
+
+
+def test_plaid_transactions_breaks_on_empty_page_without_infinite_loop(mocker):
+    client = plaid_source.PlaidClient()
+    post = mocker.patch.object(
+        client,
+        "_post",
+        return_value={"transactions": [], "total_transactions": 50},
+    )
+    result = client.transactions("tok", "2026-01-01", "2026-02-01")
+    assert result == []
+    assert post.call_count == 1
+
+
+def test_unmapped_transaction_uses_unknown_account_not_merchant_name():
+    txn = {
+        "account_id": "unmapped-acc",
+        "transaction_id": "tx-1",
+        "date": "2026-06-01",
+        "amount": 12.0,
+        "merchant_name": "Starbucks",
+        "name": "STARBUCKS STORE 999",
+        "personal_finance_category": {"primary": "FOOD_AND_DRINK"},
+    }
+    df = plaid_source.transaction_frame([txn], {"account_mappings": {}})
+    assert df.iloc[0]["Account"] == "Unknown Account"
+    summary = plaid_source.reconcile(
+        pd.DataFrame(columns=plaid_source.config.GLOBAL.COLUMN_NAMES), df
+    )
+    assert summary["account_mapping_gaps"] == 1
+
+
+def test_toyota_sign_correction_is_case_insensitive():
+    item = {"account_mappings": {"acct": "StarOne Checking"}}
+    frame = plaid_source.transaction_frame(
+        [
+            {
+                "account_id": "acct",
+                "transaction_id": "toyota-case",
+                "date": "2026-10-06",
+                "name": "TOYOTA ACH RTL WEB",
+                "amount": -511.46,
+                "personal_finance_category": {"primary": "TRANSFER_IN"},
+            }
+        ],
+        item,
+    )
+    assert len(frame) == 1
+    assert frame.iloc[0]["Amount"] == -511.46
+    assert frame.iloc[0]["Category"] == "Transportation"
+
+
+def test_plaid_detailed_categories_and_exclude_pending(monkeypatch):
+    item = {"account_mappings": {"acct": "Card"}}
+    txns = [
+        {
+            "account_id": "acct",
+            "transaction_id": "groc",
+            "date": "2026-06-01",
+            "amount": 50.0,
+            "merchant_name": "Local Market",
+            "name": "Local Market",
+            "personal_finance_category": {
+                "primary": "FOOD_AND_DRINK",
+                "detailed": "FOOD_AND_DRINK_GROCERIES",
+            },
+        },
+        {
+            "account_id": "acct",
+            "transaction_id": "coffee",
+            "date": "2026-06-01",
+            "amount": 6.0,
+            "merchant_name": "Roastery",
+            "name": "Roastery",
+            "personal_finance_category": {
+                "primary": "FOOD_AND_DRINK",
+                "detailed": "FOOD_AND_DRINK_COFFEE",
+            },
+        },
+        {
+            "account_id": "acct",
+            "transaction_id": "rent",
+            "date": "2026-06-01",
+            "amount": 3000.0,
+            "merchant_name": "Landlord",
+            "name": "Landlord",
+            "personal_finance_category": {
+                "primary": "RENT_AND_UTILITIES",
+                "detailed": "RENT_AND_UTILITIES_RENT",
+            },
+        },
+        {
+            "account_id": "acct",
+            "transaction_id": "xfer-out",
+            "date": "2026-06-01",
+            "amount": 1000.0,
+            "merchant_name": "Brokerage Transfer",
+            "name": "Brokerage Transfer",
+            "personal_finance_category": {
+                "primary": "TRANSFER_OUT",
+                "detailed": "TRANSFER_OUT_ACCOUNT_TRANSFER",
+            },
+        },
+        {
+            "account_id": "acct",
+            "transaction_id": "pend",
+            "date": "2026-06-02",
+            "amount": 15.0,
+            "pending": True,
+            "merchant_name": "Diner",
+            "name": "Diner",
+            "personal_finance_category": {"primary": "FOOD_AND_DRINK"},
+        },
+    ]
+
+    monkeypatch.delenv("PLAID_EXCLUDE_PENDING", raising=False)
+    df_default = plaid_source.transaction_frame(txns, item)
+    assert df_default["ID"].tolist() == ["plaid:groc", "plaid:coffee", "plaid:pend"]
+    assert df_default["Category"].tolist() == [
+        "Groceries",
+        "Food/Dining Coffee/Cafes",
+        "Food/Dining Restaurants",
+    ]
+
+    monkeypatch.setenv("PLAID_EXCLUDE_PENDING", "true")
+    df_no_pending = plaid_source.transaction_frame(txns, item)
+    assert df_no_pending["ID"].tolist() == ["plaid:groc", "plaid:coffee"]
+
+
+def test_merge_transactions_strips_same_sync_removed_and_keeps_modified():
+    existing = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Pending Cafe",
+                "Amount": -5.0,
+                "Category": "Food",
+                "Account": "Card",
+                "ID": "plaid:old_pending",
+                "Description": "Pending Cafe",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Legacy Blank",
+                "Amount": "",
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "legacy-blank",
+                "Description": "Legacy Blank",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Formatted Currency",
+                "Amount": "-$1,234.56",
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "legacy-formatted",
+                "Description": "Formatted Currency",
+            },
+        ]
+    )
+    additions = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Ghost Pending",
+                "Amount": -10.0,
+                "Category": "Food",
+                "Account": "Card",
+                "ID": "plaid:ghost",
+                "Description": "Ghost Pending",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Posted Cafe",
+                "Amount": -6.0,
+                "Category": "Food",
+                "Account": "Card",
+                "ID": "plaid:posted",
+                "Description": "Posted Cafe",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Old Name",
+                "Amount": -20.0,
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "plaid:mod_me",
+                "Description": "Old Name",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Updated Name",
+                "Amount": -25.0,
+                "Category": "Groceries",
+                "Account": "Card",
+                "ID": "plaid:mod_me",
+                "Description": "Updated Name",
+            },
+        ]
+    )
+    merged = plaid_source.merge_transactions(
+        existing,
+        additions,
+        {"plaid:mod_me"},
+        {"plaid:ghost"},
+        superseded_pending_ids={"plaid:old_pending"},
+    )
+    assert "plaid:ghost" not in merged["ID"].tolist()
+    assert "plaid:old_pending" not in merged["ID"].tolist()
+    mod_row = merged[merged["ID"] == "plaid:mod_me"].iloc[0]
+    assert mod_row["Merchant"] == "Updated Name"
+    assert mod_row["Category"] == "Groceries"

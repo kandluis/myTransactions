@@ -54,7 +54,6 @@ SKIPPED_ACCOUNTS:
   - "Smartly Card Ending In 3855"
   - "Sofi Savings"
   - "Spark Cash Select Ending In 0527"
-  - "Trust Sp 500 Direct Portfolio"
   - "Visa Signature Business"
   - "Way2save Savings Ending in 7505"
   - "Wealthfront Cash Account"
@@ -140,6 +139,8 @@ IGNORED_CATEGORIES:
   # Transferin spelling for legacy-provider data.
   - "Transfer In"
   - "Transferin"
+  - "Transfer Out"
+  - "Transferout"
   - "Transfers"
 IGNORED_TXNS:
   - "75164122_2980191656_0"
@@ -157,7 +158,6 @@ IGNORED_TXNS:
   - "75164122_3065157429_0"
   - "75164122_3065157436_0"
   - "75164122_3065157435_0"
-  - "75164122_3064336388_0"
   - "75164122_3064336388_0"
   - "75164122_3065157433_0"
   - "75164122_3064336393_0"
@@ -203,7 +203,6 @@ IGNORED_TXNS:
   - "75164122_3179569625_0"
   - "75164122_3188045443_0"
   - "75164122_3188045489_0"
-  - "75164122_3188045440_0"
   - "75164122_3188045440_0"
   - "75164122_3188045437_0"
   - "75164122_3188045433_0"
@@ -271,28 +270,14 @@ IGNORED_TXNS:
   - 100003701537757
   - 10000373177986
   - 100003785448561
-  - 100003785448561
-  - 100003785448561
-  - 100003785448561
   - 10000403123091
   - 100004044197103
-  - 100004044197103
-  - 100004103238943
-  - 100004103238943
-  - 100004103238943
   - 100004103238943
   - 100004198915165
-  - 100004230641230
-  - 100004230641230
   - 100004230641230
   - 10000425039822
   - 10000440802298
   - 100004430140404
-  - 100004430140404
-  - 100004430140404
-  - 100004572850497
-  - 100004572850497
-  - 100004572850497
   - 100004572850497
   - 10000463928154
   - 10000477314596
@@ -300,66 +285,29 @@ IGNORED_TXNS:
   - 10000482031961
   - 10000493040975
   - 100004969421086
-  - 100004969421086
-  - 100004969421086
-  - 100004969421086
-  - 100005057909635
-  - 100005057909635
   - 100005057909635
   - 10000510385754
   - 10000526914082
   - 100005324738057
-  - 100005324738057
-  - 100005324738057
-  - 100005324738057
   - 10000533991279
   - 100005645642374
-  - 100005645642374
-  - 100005645642374
-  - 100005645642374
-  - 100005826501041
-  - 100005826501041
-  - 100005826501041
   - 100005826501041
   - 10000593566185
   - 100005960491259
-  - 100005960491259
-  - 100005960491259
-  - 100005960491259
   - 100006039239129
   - 100006100156190
-  - 100006100156190
-  - 100006100156190
-  - 100006100156190
-  - 100006240988050
-  - 100006240988050
-  - 100006240988050
   - 100006240988050
   - 100006248571947
-  - 100006266466473
-  - 100006266466473
-  - 100006266466473
-  - 100006266466473
   - 100006266466473
   - 10000636085667
   - 10000648285663
   - 100006606071238
-  - 100006606071238
-  - 100006606071238
-  - 100006606071238
-  - 100006606071238
-  - 100006762653144
-  - 100006762653144
-  - 100006762653144
   - 100006762653144
   - 100006844939390
   - 100006860099826
   - 100007007134265
-  - 100007007134265
-  - 100007007134266
   - 100007007134266
   - 100007035630082
-  - 100007040518667
   - 100007040518667
   - 100007687590704
   - 100008076768826
@@ -496,6 +444,7 @@ MERCHANT_NORMALIZATION:
   - "Durham Sister"
   - "El Camino Hospital"
   - "Eonmobil"
+  - "Exxonmobil"
   - "Five Guys"
   - "Groupon"
   - "Happy Lamb"
@@ -707,13 +656,13 @@ ENDS_WITH_REMOVAL:
   - " Ca"
 CATEGORY_MAP:
   # Plaid personal_finance_category.primary values (after _Normalize strips underscores)
-  "Bankfees": "Financial"
+  "Bankfees": "Financial Fees"
   "Foodanddrink": "Food/Dining Restaurants"
   "Generalmerchandise": "Shopping"
   "Generalservices": "Services/Other"
   "Governmentandnonprofit": "Services/Other"
   "Homeimprovement": "Shopping"
-  "Loanpayments": "Financial"
+  "Loanpayments": "Loan Payment"
   "Medical": "Healthcare"
   "Other": "Services/Other"
   "Personalcare": "Services/Other"
@@ -727,7 +676,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Aarp: "Services/Other"
   Actmountain View Rec: Entertainment
   Adorable Farmers: Groceries
-  Advisory Fee: Financial
+  Advisory Fee: "Financial Fees"
   Air T Vad X: Travel
   Airborne Gymnastics: Entertainment
   Alibaba Group Hldg Ltd Fsponsored Adr Adr Reps Ord Shs: Financial
@@ -737,7 +686,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   American X Fort Worth Tx: Travel
   Amex Dining Credit: "Food/Dining Restaurants"
   Amex Resy Credit: "Food/Dining Restaurants"
-  Annual Fee: Financial
+  Annual Fee: "Financial Fees"
   Aria Gas And Market Cupertino: Transportation
   Artesanias Juarez: Shopping
   Avas Downtowmountain View: Groceries
@@ -763,7 +712,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Debbies Germmountain View: "Food/Dining Coffee/Cafes"
   Diamond Gas Mart Mountain View: Transportation
   Dicks Sporting Goods: Shopping
-  Digit: Financial
+  Digit: "Financial Fees"
   Doches Credit Union: Financial
   East Bay Reg Park Dist Oakland: Entertainment
   Ecma Svmd: Healthcare
@@ -775,8 +724,8 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Fantasy Of Lights: Entertainment
   Farm Fresh Supermarkets: Groceries
   Fashion: Shopping
-  Fee Account Transfer Fee: Financial
-  Fee Account Transfer Fee Iramaint: Financial
+  Fee Account Transfer Fee: "Financial Fees"
+  Fee Account Transfer Fee Iramaint: "Financial Fees"
   Fig Tree: "Food/Dining Restaurants"
   Fu Lam Mum: "Food/Dining Restaurants"
   Ghiggeri Stoneba Sunnyvale: "Services/Other"
@@ -811,9 +760,9 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Mntn View Allmountain View: Transportation
   Moffett Field Hist Mountain View: Entertainment
   Moffett Valermountain View: Transportation
-  Monthly Maintenance Fee: Financial
-  Monthly Maintenance Fee Waived: Financial
-  Monthly Service Fee: Financial
+  Monthly Maintenance Fee: "Financial Fees"
+  Monthly Maintenance Fee Waived: "Financial Fees"
+  Monthly Service Fee: "Financial Fees"
   Mothers Milk X: Healthcare
   Namo Dallas Tx: "Food/Dining Restaurants"
   New York Times: Entertainment
@@ -830,7 +779,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Pinnacle Physical Ther Mountain View: Healthcare
   Platinum Digital Entertainment Credit: Entertainment
   Platinum Resy Credit: "Food/Dining Restaurants"
-  Points Development Usan Francisco: Financial
+  Points Development Usan Francisco: "Financial Fees"
   Pokeworks Mountain Mountain View: "Food/Dining Restaurants"
   Powers Law Group Pc Houston Tx: "Services/Other"
   Primary: Financial
@@ -849,7 +798,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Seabrighsanta Cruz: "Food/Dining Restaurants"
   Selecta Sas Le Bourget Fra: Travel
   Service: "Services/Other"
-  Service Fee Tn: Financial
+  Service Fee Tn: "Financial Fees"
   Service Navigo Paris Fra: Transportation
   Sherwinwilliams: Shopping
   Sp Bared Footwear Auarmadale Au: Shopping
@@ -882,7 +831,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Trust Sp Direct Portfolio: Financial
   Tstseoul Corndog Fr Escondido: "Food/Dining Restaurants"
   Tstshoreline Lake Ame Mountain View: "Food/Dining Restaurants"
-  Turbotax: Financial
+  Turbotax: "Financial Fees"
   Udon Mugmountain View: "Food/Dining Restaurants"
   Uepmr Bao Kmountain View: "Food/Dining Restaurants"
   Uepsoong Soong Restau: "Food/Dining Restaurants"
@@ -897,7 +846,6 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
 MERCHANT_TO_CATEGORY_MAP:
   adidas: Shopping
   adj redist: Financial
-  admin: Financial
   airbnb: Travel
   airline: Travel
   airlines: Travel
@@ -908,7 +856,6 @@ MERCHANT_TO_CATEGORY_MAP:
   amazon: Shopping
   amc: Entertainment
   anza: Transportation
-  apex: Financial
   apple: Shopping
   arco: Transportation
   arteagas: "Food/Dining Coffee/Cafes"
@@ -918,13 +865,10 @@ MERCHANT_TO_CATEGORY_MAP:
   audible: Entertainment
   autozone: Transportation
   aveda: Shopping
-  average: Financial
   avis: Travel
   bakery: "Food/Dining Coffee/Cafes"
-  balance: Financial
   banana: Shopping
   bandito: Groceries
-  bank: Financial
   bbq: "Food/Dining Restaurants"
   beckmanns: "Food/Dining Coffee/Cafes"
   bestbuy: Shopping
@@ -939,13 +883,11 @@ MERCHANT_TO_CATEGORY_MAP:
   burdick: "Food/Dining Coffee/Cafes"
   burger: "Food/Dining Restaurants"
   cafe: "Food/Dining Coffee/Cafes"
-  capital: Financial
   cardenas: Groceries
   cardtronics: Financial
   cashback: Financial
   cerebelly: "Meal Delivery"
   chargepoint: Transportation
-  chase: Financial
   chevron: Transportation
   chez: "Food/Dining Restaurants"
   chicken: "Food/Dining Restaurants"
@@ -1088,7 +1030,6 @@ MERCHANT_TO_CATEGORY_MAP:
   mcdonalds: "Food/Dining Restaurants"
   medical: Healthcare
   megabus: Travel
-  membership: Financial
   mervyns: Shopping
   meter: Transportation
   meters: Transportation
@@ -1121,7 +1062,6 @@ MERCHANT_TO_CATEGORY_MAP:
   parts: Shopping
   party: Shopping
   paul super sweets: Groceries
-  paypal: Financial
   peacock: Entertainment
   pedro aguilar: Groceries
   peets: "Food/Dining Coffee/Cafes"
@@ -1142,11 +1082,11 @@ MERCHANT_TO_CATEGORY_MAP:
   radiology: Healthcare
   ramen: "Food/Dining Restaurants"
   ranch: Groceries
-  refund: Financial
   rentacar: Travel
   resendiz farm: Groceries
   restaur: "Food/Dining Restaurants"
   restaurant: "Food/Dining Restaurants"
+  restaurants: "Food/Dining Restaurants"
   riteaid: Healthcare
   roadside roti: "Food/Dining Restaurants"
   robbie: Transportation
@@ -1206,10 +1146,12 @@ MERCHANT_TO_CATEGORY_MAP:
   the bunny hive: Education
   the tech interactive: Entertainment
   thistle: "Meal Delivery"
+  thistleco: "Meal Delivery"
   three: "Food/Dining Restaurants"
   ticketsatwork: Entertainment
   tire: Transportation
   tjma: Shopping
+  tj maxx: Shopping
   tmobile: Utilities
   tofu: "Food/Dining Restaurants"
   tong sui: "Food/Dining Coffee/Cafes"
@@ -1232,12 +1174,12 @@ MERCHANT_TO_CATEGORY_MAP:
   univ: Education
   usps: "Services/Other"
   valero: Transportation
-  venmo: Financial
   verizon: Utilities
   victorias: Shopping
   virgin: Travel
   vuong: "Food/Dining Restaurants"
   walgreen: Healthcare
+  walgreens: Healthcare
   walmart: Shopping
   wayfair: Shopping
   whataburger: "Food/Dining Restaurants"

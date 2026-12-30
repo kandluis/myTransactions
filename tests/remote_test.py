@@ -590,7 +590,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-05",
                         "Merchant": "Typhoon Streets Asia",
                         "Amount": -2.00,
-                        "Category": "Food/Dining Restaurants",
+                        "Category": "Restaurants",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426669,
                         "Description": "Typhoon Streets Asia",
@@ -599,7 +599,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-05",
                         "Merchant": "Typhoon Streets Asia",
                         "Amount": -8.40,
-                        "Category": "Food/Dining Restaurants",
+                        "Category": "Restaurants",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426720,
                         "Description": "Typhoon Streets Asia",
@@ -898,7 +898,9 @@ def test_partial_update_preserves_success_timestamp(mocker) -> None:
         title=remote.config.GLOBAL.RAW_TRANSACTIONS_TITLE
     )
     worksheet = sheet.worksheet_by_title.return_value
-    worksheet.set_dataframe.assert_called_once_with(transactions, "A1", fit=True)
+    worksheet.set_dataframe.assert_called_once_with(
+        transactions, "A1", fit=True, escape_formulae=True, nan=""
+    )
     worksheet.update_values.assert_not_called()
 
 
@@ -1129,3 +1131,281 @@ def test_config_plaid_category_and_merchant_cleanup_rules() -> None:
         "Groceries",
         "Food/Dining Restaurants",
     ]
+
+
+def test_categorization_word_boundaries_normalization_and_real_expenses() -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Steakhouse Grill",
+                "Amount": -80.0,
+                "Category": "Food/Dining Restaurants",
+                "Account": "Card",
+                "ID": "plaid:1",
+                "Description": "Steakhouse Grill",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Seattle Mariners",
+                "Amount": -50.0,
+                "Category": "Entertainment",
+                "Account": "Card",
+                "ID": "plaid:2",
+                "Description": "Seattle Mariners",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Photo Studio",
+                "Amount": -120.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:3",
+                "Description": "Photo Studio",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Steamboat Ski Resort",
+                "Amount": -200.0,
+                "Category": "Travel",
+                "Account": "Card",
+                "ID": "plaid:4",
+                "Description": "Steamboat Ski Resort",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Oura Ring CA",
+                "Amount": -6.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:5",
+                "Description": "Oura Ring CA",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "SQ *Oura Ring",
+                "Amount": -6.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:6",
+                "Description": "SQ *Oura Ring",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "ExxonMobil",
+                "Amount": -45.0,
+                "Category": "Transportation",
+                "Account": "Card",
+                "ID": "plaid:7",
+                "Description": "ExxonMobil",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "TJ Maxx",
+                "Amount": -35.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:8",
+                "Description": "TJ Maxx",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Turbotax",
+                "Amount": -89.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:9",
+                "Description": "Turbotax",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "PAYPAL *EBAY",
+                "Amount": -45.0,
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "plaid:10",
+                "Description": "PAYPAL *EBAY",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Food Bank Donation",
+                "Amount": -100.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:11",
+                "Description": "Food Bank Donation",
+            },
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Generic Wire",
+                "Amount": -500.0,
+                "Category": "Transferout",
+                "Account": "Card",
+                "ID": "plaid:12",
+                "Description": "Generic Wire",
+            },
+        ]
+    )
+
+    cleaned = remote._cleanTxns(remote.ApplyCategoryRules(txns))
+    by_id = cleaned.set_index("ID")
+
+    assert by_id.loc["plaid:1", "Category"] == "Food/Dining Restaurants"
+    assert by_id.loc["plaid:2", "Category"] == "Entertainment"
+    assert by_id.loc["plaid:3", "Category"] == "Services/Other"
+    assert by_id.loc["plaid:4", "Merchant"] == "Steamboat Ski Resort"
+    assert by_id.loc["plaid:4", "Category"] == "Travel"
+    assert by_id.loc["plaid:5", "Category"] == "Healthcare"
+    assert by_id.loc["plaid:6", "Category"] == "Healthcare"
+    assert by_id.loc["plaid:7", "Merchant"] == "Exxonmobil"
+    assert by_id.loc["plaid:8", "Merchant"] == "Tj Maxx"
+    assert by_id.loc["plaid:8", "Category"] == "Shopping"
+    assert by_id.loc["plaid:9", "Category"] == "Financial Fees"
+    assert by_id.loc["plaid:10", "Category"] == "Shopping"
+    assert by_id.loc["plaid:11", "Category"] == "Services/Other"
+    assert "plaid:12" not in by_id.index
+
+
+def test_sheet_overrides_apply_by_id_merchant_and_ignored(mocker) -> None:
+    overrides_df = pd.DataFrame(
+        [
+            {
+                "ID": "plaid:1",
+                "Merchant": "Custom Merchant",
+                "Category": "Education",
+                "Ignored": "",
+            },
+            {
+                "ID": "",
+                "Merchant": "Coffee Lab",
+                "Category": "Food/Dining Coffee/Cafes",
+                "Ignored": "",
+            },
+            {
+                "ID": "plaid:3",
+                "Merchant": "",
+                "Category": "",
+                "Ignored": "true",
+            },
+        ]
+    )
+    sheet = mocker.MagicMock()
+    sheet.worksheet_by_title.return_value.get_as_df.return_value = overrides_df
+
+    loaded = remote.load_sheet_overrides(sheet)
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Orig",
+                "Amount": -10.0,
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "plaid:1",
+                "Description": "Orig",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Coffee Lab",
+                "Amount": -5.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "plaid:2",
+                "Description": "Coffee Lab",
+            },
+            {
+                "Date": "2026-06-03",
+                "Merchant": "Hide Me",
+                "Amount": -20.0,
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "plaid:3",
+                "Description": "Hide Me",
+            },
+        ]
+    )
+    result = remote.apply_sheet_overrides(txns, loaded)
+
+    assert result["ID"].tolist() == ["plaid:1", "plaid:2"]
+    assert result.loc[0, "Merchant"] == "Custom Merchant"
+    assert result.loc[0, "Category"] == "Education"
+    assert result.loc[1, "Category"] == "Food/Dining Coffee/Cafes"
+
+
+def test_load_sheet_overrides_missing_tab_is_graceful_noop(mocker) -> None:
+    sheet = mocker.MagicMock()
+    sheet.worksheet_by_title.side_effect = KeyError("Overrides")
+    loaded = remote.load_sheet_overrides(sheet)
+    assert loaded.empty
+
+
+def test_update_google_sheet_drop_guard_and_append_mode(mocker) -> None:
+    sheet = mocker.MagicMock()
+    ws = mocker.MagicMock()
+    sheet.worksheet_by_title.return_value = ws
+    small_df = pd.DataFrame([{"Date": "2026-06-01", "ID": "1"}])
+
+    with pytest.raises(utils.ScraperError, match="Refusing to overwrite"):
+        remote.UpdateGoogleSheet(
+            sheet,
+            small_df,
+            None,
+            mark_scrape_success=False,
+            previous_transaction_count=200,
+        )
+    ws.set_dataframe.assert_not_called()
+
+    remote.UpdateGoogleSheet(
+        sheet,
+        small_df,
+        None,
+        mark_scrape_success=False,
+        previous_transaction_count=200,
+        allow_row_drop=True,
+    )
+    ws.set_dataframe.assert_called_once()
+
+    ws.reset_mock()
+    append_df = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-02",
+                "Merchant": "=HYPERLINK()",
+                "Amount": -5.0,
+                "Category": "Shopping",
+                "Account": "Card",
+                "ID": "plaid:new",
+                "Description": "+123",
+            }
+        ]
+    )
+    remote.UpdateGoogleSheet(
+        sheet,
+        append_df,
+        None,
+        mark_scrape_success=False,
+        append_only_rows=append_df,
+    )
+    ws.append_table.assert_called_once()
+    appended_row = ws.append_table.call_args.args[0][0]
+    assert appended_row[1] == "'=HYPERLINK()"
+    assert appended_row[6] == "'+123"
+
+
+def test_log_categorization_audit_reports_counts(caplog) -> None:
+    df = pd.DataFrame(
+        [
+            {"Category": "Uncategorized"},
+            {"Category": "Services/Other"},
+            {"Category": "Groceries"},
+        ]
+    )
+    with caplog.at_level("INFO", logger="remote"):
+        summary = remote.log_categorization_audit(df, ignored_count=4)
+    assert summary == {
+        "total": 3,
+        "uncategorized": 1,
+        "services_other": 1,
+        "ignored": 4,
+    }
+    assert "uncategorized=1 services_other=1 ignored=4" in caplog.text

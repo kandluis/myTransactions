@@ -1,58 +1,90 @@
-import os
+from pathlib import Path
 import runpy
 import sys
-import updater
-
-from _pytest.monkeypatch import MonkeyPatch
-from google.oauth2 import service_account
 from unittest.mock import MagicMock
 
+import pandas as pd
+import pytest
+from _pytest.monkeypatch import MonkeyPatch
+from google.oauth2 import service_account
 
-def test_updater_dry_run(
+import updater
+import utils
+
+
+def test_updater_dry_run_isolated(
     test_env: MonkeyPatch,
     test_creds: service_account.Credentials,
     mockSheet: MagicMock,
     mocker,
+    tmp_path: Path,
 ) -> None:
-    sheetsClient = mocker.MagicMock()
-    sheetsClient.open.return_value = mockSheet
-    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheetsClient)
+    test_env.chdir(tmp_path)
+    sheets_client = mocker.MagicMock()
+    sheets_client.open.return_value = mockSheet
+    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheets_client)
 
-    # Run main with dry_run
     updater.main(["--dry_run"])
 
-    # Verify the local file is created
-    assert os.path.exists("transactions_updated.csv")
-
-    # Cleanup local file
-    try:
-        os.remove("transactions_updated.csv")
-    except OSError:
-        pass
+    output_csv = tmp_path / "transactions_updated.csv"
+    assert output_csv.exists()
+    df = pd.read_csv(output_csv)
+    assert not df.empty
 
 
-def test_updater_write(
+def test_updater_write_works_without_empower_creds_and_preserves_freshness(
     test_env: MonkeyPatch,
     test_creds: service_account.Credentials,
     mockSheet: MagicMock,
     mocker,
+    tmp_path: Path,
 ) -> None:
-    sheetsClient = mocker.MagicMock()
-    sheetsClient.open.return_value = mockSheet
-    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheetsClient)
-
-    # Spy on remote.UpdateGoogleSheet
+    test_env.chdir(tmp_path)
+    test_env.delenv("ACCOUNT_USERNAME", raising=False)
+    test_env.delenv("PASSWORD", raising=False)
+    sheets_client = mocker.MagicMock()
+    sheets_client.open.return_value = mockSheet
+    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheets_client)
+    lock_spy = mocker.spy(updater.scraper, "acquire_scrape_lock")
     spy_update = mocker.spy(updater.remote, "UpdateGoogleSheet")
 
-    # Run main in write mode (no args)
     updater.main([])
 
-    # Verify UpdateGoogleSheet was called
+    lock_spy.assert_called_once()
     spy_update.assert_called_once()
+    assert spy_update.call_args.kwargs["mark_scrape_success"] is False
+    assert spy_update.call_args.kwargs["previous_transaction_count"] is not None
 
-    # Cleanup any local files if created
-    if os.path.exists("transactions_updated.csv"):
-        os.remove("transactions_updated.csv")
+
+def test_updater_enforces_max_drop_rows(
+    test_env: MonkeyPatch,
+    test_creds: service_account.Credentials,
+    mocker,
+    tmp_path: Path,
+) -> None:
+    test_env.chdir(tmp_path)
+    rows = [
+        {
+            "Date": "2026-06-01",
+            "Merchant": "Transfer",
+            "Amount": -10.0,
+            "Category": "Transfer",
+            "Account": "Card",
+            "ID": f"id-{i}",
+            "Description": "Transfer",
+        }
+        for i in range(10)
+    ]
+    ws = mocker.MagicMock()
+    ws.get_as_df.return_value = pd.DataFrame(rows)
+    sheet = mocker.MagicMock()
+    sheet.worksheet_by_title.return_value = ws
+    sheets_client = mocker.MagicMock()
+    sheets_client.open.return_value = sheet
+    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheets_client)
+
+    with pytest.raises(utils.ScraperError, match="Refusing to overwrite"):
+        updater.main(["--max-drop-rows", "5"])
 
 
 def test_main_entrypoint(
@@ -60,20 +92,14 @@ def test_main_entrypoint(
     test_creds: service_account.Credentials,
     mockSheet: MagicMock,
     mocker,
+    tmp_path: Path,
 ) -> None:
-    sheetsClient = mocker.MagicMock()
-    sheetsClient.open.return_value = mockSheet
-    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheetsClient)
+    test_env.chdir(tmp_path)
+    test_env.setattr(sys, "argv", ["updater.py", "--dry_run"])
+    sheets_client = mocker.MagicMock()
+    sheets_client.open.return_value = mockSheet
+    mocker.patch.object(updater.pygsheets, "authorize", return_value=sheets_client)
 
-    # Mock sys.argv to emulate command-line invocation
-    sys.argv = ["updater.py", "--dry_run"]
     runpy.run_module("updater", run_name="__main__")
 
-    # Verify the local file is created
-    assert os.path.exists("transactions_updated.csv")
-
-    # Cleanup local file
-    try:
-        os.remove("transactions_updated.csv")
-    except OSError:
-        pass
+    assert (tmp_path / "transactions_updated.csv").exists()

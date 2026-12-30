@@ -1,3 +1,5 @@
+from datetime import date
+import subprocess
 import empower
 import pytest
 
@@ -6,13 +8,17 @@ def test_api_request_non_ok_status(mocker):
     session = mocker.MagicMock()
     response = mocker.MagicMock()
     response.status_code = 404
-    response.headers = {}  # Fix: ensure headers is a dict
+    response.headers = {}
     session.request.return_value = response
     pc = empower.PersonalCapital()
     pc.session = session
 
     with pytest.raises(RuntimeError):
         pc._api_request("get", "/test")
+
+    assert session.request.call_args.kwargs["timeout"] == (
+        empower.DEFAULT_HTTP_TIMEOUT_SECONDS
+    )
 
 
 def test_api_request_non_json_response(mocker):
@@ -52,18 +58,23 @@ def test_api_request_cloudflare_challenge_has_concise_error(mocker, caplog):
     assert "test-ray-SJC" in caplog.text
 
 
-def test_api_request_success_false(mocker):
+def test_api_request_success_false_sanitizes_tokens(mocker):
     session = mocker.MagicMock()
     response = mocker.MagicMock()
     response.status_code = 200
     response.headers = {"content-type": "application/json"}
-    response.text = '{"spHeader": {"success": false}}'
+    response.text = (
+        '{"spHeader": {"success": false, "csrf": "secret-csrf", '
+        '"userGuid": "secret-guid", "errors": [{"code": 500, "message": "oops"}]}}'
+    )
     session.request.return_value = response
     pc = empower.PersonalCapital()
     pc.session = session
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as exc:
         pc._api_request("get", "/test")
+    assert "secret-csrf" not in str(exc.value)
+    assert "secret-guid" not in str(exc.value)
 
 
 def test_api_request_expired_session(mocker):
@@ -85,12 +96,10 @@ def test_login(mocker):
     mock_session = mocker.MagicMock()
     pc.session = mock_session
 
-    # Mock Step 1: Initial Authentication
     mock_auth_response = mocker.MagicMock()
     mock_auth_response.json.return_value = {"success": True, "idToken": "test_token"}
     mock_session.post.return_value = mock_auth_response
 
-    # Mock Step 2: Token Authentication
     mock_token_response = {
         "spHeader": {
             "success": False,
@@ -100,14 +109,15 @@ def test_login(mocker):
     }
     mocker.patch.object(pc, "_api_request", return_value=mock_token_response)
 
-    # Mock Step 4: Authenticate SMS
     mocker.patch("empower.sys.stdin.isatty", return_value=True)
     mocker.patch("empower.input", return_value="123456")
 
     pc.login("test_email", "test_password")
 
-    # Assertions
     mock_session.post.assert_called_once()
+    assert mock_session.post.call_args.kwargs["timeout"] == (
+        empower.DEFAULT_HTTP_TIMEOUT_SECONDS
+    )
     pc._api_request.assert_any_call(
         "post",
         "/api/credential/authenticateToken",
@@ -122,6 +132,31 @@ def test_login(mocker):
     )
     assert pc._email == "test_email"
     assert pc._csrf == "test_csrf"
+
+
+def test_sms_command_runs_without_shell_and_with_timeout(mocker, monkeypatch):
+    pc = empower.PersonalCapital()
+    monkeypatch.delenv("SMS_CODE", raising=False)
+    monkeypatch.setenv("SMS_COMMAND", "echo 654321")
+    check_output = mocker.patch.object(
+        subprocess, "check_output", return_value=b"654321\n"
+    )
+    assert pc._read_sms_code() == "654321"
+    check_output.assert_called_once_with(
+        ["echo", "654321"],
+        shell=False,
+        timeout=empower.SMS_COMMAND_TIMEOUT_SECONDS,
+    )
+
+
+def test_get_transaction_data_computes_end_date_at_call_time(mocker):
+    pc = empower.PersonalCapital()
+    req = mocker.patch.object(
+        pc, "_api_request", return_value={"spData": {"transactions": []}}
+    )
+    pc.get_transaction_data(start_date=date(2026, 1, 1))
+    assert req.call_args.kwargs["data"]["startDate"] == "2026-01-01"
+    assert req.call_args.kwargs["data"]["endDate"]
 
 
 def test_login_preserves_cloudflare_challenge(mocker):

@@ -584,7 +584,11 @@ def merge_transactions(
             additions = additions[
                 ~additions.apply(overlap_fingerprint, axis=1).isin(current_fps)
             ]
-        result = pd.concat([result, additions], ignore_index=True)
+        if not additions.empty:
+            if result.empty:
+                result = additions.reset_index(drop=True)
+            else:
+                result = pd.concat([result, additions], ignore_index=True)
     return result.sort_values("Date", ascending=True, ignore_index=True, kind="stable")
 
 

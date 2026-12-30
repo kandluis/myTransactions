@@ -315,9 +315,10 @@ def scrape_plaid_and_push(options: utils.ScraperOptions) -> None:
             item["last_sync_at"] = datetime.now(timezone.utc).isoformat()
             item["last_error"] = item_error.code if item_error else ""
             items[item_id] = item
+        non_empty_added = [frame for frame in all_added if not frame.empty]
         additions = (
-            pd.concat(all_added, ignore_index=True)
-            if all_added
+            pd.concat(non_empty_added, ignore_index=True)
+            if non_empty_added
             else pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES)
         )
         merged = plaid_source.merge_transactions(

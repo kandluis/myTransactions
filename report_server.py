@@ -895,9 +895,10 @@ def plaid_backfill_toyota() -> Response | tuple[Response, int]:
 
     candidates.extend(_staged_toyota_frames(state))
 
+    non_empty_candidates = [frame for frame in candidates if not frame.empty]
     additions = (
-        pd.concat(candidates, ignore_index=True)
-        if candidates
+        pd.concat(non_empty_candidates, ignore_index=True)
+        if non_empty_candidates
         else pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES)
     )
     additions = _deduplicate_toyota_history(existing, additions)

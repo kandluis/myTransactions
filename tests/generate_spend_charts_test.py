@@ -643,3 +643,22 @@ def test_load_transactions_from_sheets_uses_spreadsheet_id_when_set(
     df = generate_spend_charts.load_transactions_from_sheets()
     assert opened == [("key", "sheet-key-456")]
     assert len(df) == 3
+
+
+def test_write_spend_chart_clamps_daily_xaxis_to_data_bounds(
+    tmp_path: Path, category_config: MonkeyPatch
+) -> None:
+    spend = generate_spend_charts.prepare_spend_data(
+        _outlier_txns(),
+        top_n_categories=None,
+        cap_daily_spend=100.0,
+        skip_cleanup=True,
+    )
+    output_path = tmp_path / "clamped.html"
+    generate_spend_charts.write_spend_chart(spend, output_path, window=2)
+    html_text = output_path.read_text()
+    min_date = spend["Date"].min().strftime("%Y-%m-%d")
+    max_date = spend["Date"].max().strftime("%Y-%m-%d")
+    assert f'"range":["{min_date}","{max_date}"]' in html_text
+    assert f'"clipmin":"{min_date}"' in html_text
+    assert f'"clipmax":"{max_date}"' in html_text

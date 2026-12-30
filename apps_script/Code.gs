@@ -149,8 +149,13 @@ function getSheetDashboardState() {
   const scrapeCells = sheet.getRange('D2:D5').getDisplayValues();
   const reportCells = sheet.getRange('F1:F6').getDisplayValues();
 
-  const lastScrapeDisplay = String(scrapeCells[0][0] || '').trim();
-  const lastScrapeHost = String(scrapeCells[1][0] || '').trim();
+  // remote.UpdateGoogleSheet writes pd.DataFrame([today_string, hostname]) at D2,
+  // placing column header "0" in D2, formatted date in D3, host in D4, ISO UTC in D5.
+  const d2Value = String(scrapeCells[0][0] || '').trim();
+  const d3Value = String(scrapeCells[1][0] || '').trim();
+  const d4Value = String(scrapeCells[2][0] || '').trim();
+  const lastScrapeDisplay = d2Value === '0' ? d3Value : d2Value;
+  const lastScrapeHost = d2Value === '0' ? d4Value : d3Value;
   const lastScrapeIso = String(scrapeCells[3][0] || '').trim();
 
   const reportUrlRaw = String(reportCells[0][0] || '').trim();

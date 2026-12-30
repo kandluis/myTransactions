@@ -1297,12 +1297,60 @@ def _build_mode_updatemenus(
     ]
 
 
+def _daily_date_bounds(spend_data: pd.DataFrame) -> Optional[tuple[str, str]]:
+    """Return inclusive (min_date, max_date) ISO strings for daily x-axes."""
+    if spend_data.empty or "Date" not in spend_data.columns:
+        return None
+    dates = pd.to_datetime(spend_data["Date"], errors="coerce").dropna()
+    if dates.empty:
+        return None
+    return (
+        pd.Timestamp(dates.min()).strftime("%Y-%m-%d"),
+        pd.Timestamp(dates.max()).strftime("%Y-%m-%d"),
+    )
+
+
+def _configure_daily_xaxes(
+    fig: go.Figure,
+    daily_rows: list[int],
+    date_bounds: Optional[tuple[str, str]],
+) -> None:
+    if not daily_rows:
+        return
+    primary_xaxis_kwargs: dict[str, Any] = {
+        "rangeselector": {
+            "buttons": [
+                {"count": 3, "label": "3M", "step": "month", "stepmode": "backward"},
+                {"count": 6, "label": "6M", "step": "month", "stepmode": "backward"},
+                {"count": 1, "label": "YTD", "step": "year", "stepmode": "todate"},
+                {"count": 1, "label": "1Y", "step": "year", "stepmode": "backward"},
+                {"count": 3, "label": "3Y", "step": "year", "stepmode": "backward"},
+                {"step": "all", "label": "All"},
+            ],
+            "bgcolor": "#f8fafc",
+            "activecolor": "#dbeafe",
+            "font": {"size": 11},
+        }
+    }
+    if date_bounds is not None:
+        min_date, max_date = date_bounds
+        primary_xaxis_kwargs["range"] = [min_date, max_date]
+        primary_xaxis_kwargs["autorangeoptions"] = {
+            "clipmin": min_date,
+            "clipmax": max_date,
+        }
+    fig.update_xaxes(row=daily_rows[0], col=1, **primary_xaxis_kwargs)
+    for synced_row in daily_rows[1:]:
+        fig.update_xaxes(matches="x", showticklabels=True, row=synced_row, col=1)
+
+
 def _configure_chart_layout(
     fig: go.Figure,
     row_map: dict[str, Optional[int]],
     *,
     num_rows: int,
     updatemenus: list[dict[str, Any]],
+    date_bounds: Optional[tuple[str, str]] = None,
 ) -> None:
     height = max(520, num_rows * 310)
     fig.update_layout(
@@ -1326,36 +1374,7 @@ def _configure_chart_layout(
     daily_rows = [
         r for r in (row_map["total"], row_map["category"], row_map["share"]) if r
     ]
-    if daily_rows:
-        fig.update_xaxes(
-            rangeselector={
-                "buttons": [
-                    {
-                        "count": 3,
-                        "label": "3M",
-                        "step": "month",
-                        "stepmode": "backward",
-                    },
-                    {
-                        "count": 6,
-                        "label": "6M",
-                        "step": "month",
-                        "stepmode": "backward",
-                    },
-                    {"count": 1, "label": "YTD", "step": "year", "stepmode": "todate"},
-                    {"count": 1, "label": "1Y", "step": "year", "stepmode": "backward"},
-                    {"count": 3, "label": "3Y", "step": "year", "stepmode": "backward"},
-                    {"step": "all", "label": "All"},
-                ],
-                "bgcolor": "#f8fafc",
-                "activecolor": "#dbeafe",
-                "font": {"size": 11},
-            },
-            row=daily_rows[0],
-            col=1,
-        )
-        for synced_row in daily_rows[1:]:
-            fig.update_xaxes(matches="x", showticklabels=True, row=synced_row, col=1)
+    _configure_daily_xaxes(fig, daily_rows, date_bounds)
 
     if row_map["total"] is not None:
         fig.update_yaxes(
@@ -1910,7 +1929,13 @@ def write_spend_chart(
         marker_trace_idx=marker_trace_idx,
         category_trace_indices=category_trace_indices,
     )
-    _configure_chart_layout(fig, row_map, num_rows=len(titles), updatemenus=updatemenus)
+    _configure_chart_layout(
+        fig,
+        row_map,
+        num_rows=len(titles),
+        updatemenus=updatemenus,
+        date_bounds=_daily_date_bounds(spend_data),
+    )
     chart_html = fig.to_html(
         include_plotlyjs="cdn",
         full_html=False,

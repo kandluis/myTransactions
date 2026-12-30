@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -21,28 +24,31 @@ jobs:
           filters: |
             backend:
               - '.github/**'
-              - '*.py'
+              - '**/*.py'
               - 'Dockerfile'
+              - '.dockerignore'
               - '*.toml'
               - 'Pipfile*'
               - '*.sh'
-              - '*.yaml'
+              - '**/*.yaml'
+              - 'setup.cfg'
+              - 'types/**'
   build-macos:
     needs: changes
     if: ${{ needs.changes.outputs.backend == 'true' }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v6
-      - name: Set up Python 3.12.1
+      - name: Set up Python 3.12
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12.1'
-      
+          python-version: '3.12'
+
       - name: Install pipenv
         run: |
           python -m pip install --upgrade pip
           python -m pip install --upgrade pipenv wheel
-      
+
       - id: cache-pipenv
         uses: actions/cache@v5
         with:
@@ -53,7 +59,7 @@ jobs:
         if: steps.cache-pipenv.outputs.cache-hit != 'true'
         run: |
           python -m pipenv install --deploy --dev
-      
+
       - name: Run quality checks
         run: |
           python -m pipenv run black . --check
@@ -70,7 +76,7 @@ jobs:
     if: ${{ needs.changes.outputs.backend == 'true' }}
     runs-on: ubuntu-24.04
     container:
-      image: python:3.12.1-slim-bookworm
+      image: python:3.12-slim-bookworm
     env:
       PIP_CACHE_DIR: /tmp/pip-cache
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -89,7 +95,16 @@ jobs:
           mkdir -p "$PIP_CACHE_DIR"
           python -m pip install pipenv wheel
 
+      - id: cache-pipenv-linux
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/pip-cache
+            ~/.local/share/virtualenvs
+          key: linux-py312-pipenv-${{ hashFiles('**/Pipfile.lock') }}
+
       - name: Install dependencies
+        if: steps.cache-pipenv-linux.outputs.cache-hit != 'true'
         run: |
           python -m pipenv install --deploy --dev
 
@@ -117,11 +132,12 @@ jobs:
           skip_validation: true
   deploy:
     needs: [build-macos, build-linux]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Deploy to fly.io
     runs-on: ubuntu-latest
     env:
       FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
     steps:
       - uses: actions/checkout@v6
-      - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only --update-only --detach -y
+      - uses: superfly/flyctl-actions/setup-flyctl@1.6
+      - run: flyctl deploy --remote-only --update-only -y

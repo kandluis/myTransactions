@@ -117,6 +117,7 @@ cookies.pkl
 
 # Ignore sublime project settings.
 *.sublime-project
+*.sublime-workspace
 
 # Don't commit binary -- no longer needed.
 chromedriver

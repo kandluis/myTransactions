@@ -5,7 +5,6 @@ name = "pypi"
 
 [packages]
 pygsheets = "*"
-mintotp = "*"
 google-auth = "*"
 pyyaml = "*"
 plotly = "*"
@@ -13,6 +12,7 @@ flask = "*"
 gunicorn = "*"
 pandas = "==2.3.0"
 numpy = "==2.3.1"
+python-dateutil = "*"
 pytz = "*"
 rsa = "*"
 cachetools = "*"
@@ -34,4 +34,4 @@ google-auth-stubs = "*"
 types-pyyaml = "*"
 
 [requires]
-python_version = "3.12.1"
+python_version = "3.12"

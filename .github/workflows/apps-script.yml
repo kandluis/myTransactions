@@ -26,10 +26,15 @@ jobs:
         id: auth
         env:
           CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$CLASPRC_JSON" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Apps Script deployment failed: CLASPRC_JSON secret is missing. Configure CLASPRC_JSON in repository secrets and rerun."
+              exit 1
+            fi
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Apps Script deployment is not configured yet; add CLASPRC_JSON and rerun this workflow."
+            echo "::warning::Apps Script deployment skipped because CLASPRC_JSON secret is not configured."
             exit 0
           fi
           umask 077
@@ -38,7 +43,7 @@ jobs:
 
       - name: Install clasp
         if: steps.auth.outputs.configured == 'true'
-        run: npm install --global @google/clasp
+        run: npm install --global @google/clasp@2.4.2
 
       - name: Compare local source with the bound script
         if: steps.auth.outputs.configured == 'true'
@@ -46,4 +51,4 @@ jobs:
 
       - name: Push Apps Script source
         if: steps.auth.outputs.configured == 'true'
-        run: clasp push
+        run: clasp push --force

@@ -2,22 +2,58 @@
 
 ## Environment Variables
 
-To setup the scraper, you need to follow the following steps.
+To set up the Plaid-backed scraper and web service, create a `.env` file at the
+top-level directory (never commit `.env` to git):
 
-First, a `.env` file at the top-level directory needs to exists. It should look like:
+```sh
+# Required for Google Sheets access (service account JSON as a single string)
+GOOGLE_SHEETS_CREDENTIALS=<TODO>
+
+# Required for Plaid sync (production default)
+PLAID_CLIENT_ID=<TODO>
+PLAID_SECRET=<TODO>
+PLAID_ENV=production
+PLAID_STATE_KEY=<strong-random-secret>
+PLAID_REDIRECT_URI=https://mint-scraper.fly.dev/plaid/oauth/redirect
+
+# Required for the Fly.io web service and Apps Script sidebar
+REPORT_TOKEN=<strong-random-secret>
+REPORT_BASE_URL=https://mint-scraper.fly.dev
+FLASK_SESSION_SECRET=<strong-random-secret>
+FLY_API_TOKEN=<app-scoped-fly-deploy-token>
+```
+
+Optional tuning environment variables:
+
+- `REPORT_OUTPUT_DIR`: directory for generated report files (defaults to
+  `/data/reports` on Fly).
+- `SCRAPE_FRESHNESS_SECONDS`: freshness window before `/scrape` queues a new run
+  (default: `900`).
+- `SCRAPE_JOB_STALE_SECONDS`: staleness threshold for marking an interrupted
+  durable scrape job as failed (default: `900`).
+- `SCRAPE_WORKER_START_GRACE_SECONDS`: grace window before checking whether a
+  running worker Machine has stopped (default: `30`).
+
+`GOOGLE_SHEETS_CREDENTIALS` should contain the contents of your Google Cloud
+service account `keys.json` file as a single JSON string.
+
+Note that `pipenv` automatically loads variables from `.env` into your local
+environment. If you are not using `pipenv`, export them in your shell or set
+them via `fly secrets set`.
+
+### Legacy Empower Fallback
+
+When `PLAID_CLIENT_ID` and `PLAID_SECRET` are not set, `scraper.py` falls back
+to the legacy Empower flow, which uses:
 
 ```sh
 ACCOUNT_USERNAME=<TODO>
 PASSWORD=<TODO>
-MFA_TOKEN=<TODO>
-GOOGLE_SHEETS_CREDENTIALS=<TODO> // The keys.json file for the Google sheets service, as a string.
+# Optional headless SMS auth or saved session path
+SMS_CODE=<optional-one-time-code>
+SMS_COMMAND=<optional-command-printing-code>
+SESSION_FILE_PATH=.session.pkl
 ```
-Note that MFA_TOKEN is needed for Mint accounts with 2-FA enabled, and corresponds to the token that Google Authenticator uses. With this token, the app can generate OTP on its own. If not provided, we will fall-back to text-based method and this will require user interaction.
-
-
-Additionally, you need a `keys.json` file containing valid keys to be used when accessing the Google Spreadsheet. This is just a JSON file that you should be able to download from the Google Cloud Console. You need to attach in the `GOOGLE_SHEETS_CREDENTIALS` section above as a single string.
-
-Note that we rely on `pipenv` to automatically load the variables from `.env` into your environment. If you are not using `pipenv`, you will need to load them in some other way.
 
 
 ## Python Requirements
@@ -285,7 +321,10 @@ function triggerScrape() {
 
 You can optionally read `Settings!D5` in Apps Script first and skip the
 network call when the scrape is already fresh. The server still enforces the
-freshness check and prevents overlapping runs with the scheduled scraper.
+freshness check and coordinates manual runs through durable Sheet-backed job
+state dispatched to the one-shot `scraper` Fly Machine (`SCRAPER_MACHINE_ID`).
+All web endpoints enforce HTTPS (`force_https = true` on port 80) and accept
+authentication via `?token=<REPORT_TOKEN>` or the `X-Report-Token` header.
 
 The Fly web service exposes:
 
@@ -438,7 +477,7 @@ same local checks before pushing:
 ```sh
 pipenv run black . --check
 pipenv run flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-pipenv run flake8 . --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
+pipenv run flake8 . --count --max-complexity=10 --max-line-length=88 --statistics
 pipenv run mypy .
 pipenv run pytest --cov --cov-report=xml
 ```
@@ -454,11 +493,21 @@ brew install flyctl
 ```
 
 ## Deployment
-We migrated our Heroku stack. We now leverage a custom-built Docker container that gets deployed to `fly.io` for our purposes. 
+We migrated our Heroku stack. We now leverage a custom-built Docker container
+(Python 3.12 slim, running as non-root `appuser` with locked dependencies via
+`pipenv install --system --deploy`) deployed to `fly.io`.
 
-The deployment of the container should happen automatically using Github actions whenever you push the repo. Just leverage that.
+Deployment happens automatically via GitHub Actions on pushes to `main` (never
+on pull requests) after CI checks pass, and waits for Fly.io rollout and
+`/health` checks to succeed. `fly.toml` enforces HTTPS redirection on port 80
+(`force_https = true`), checks `GET /health`, and uses `SIGTERM` with a `30s`
+graceful shutdown window.
 
-### Wait, I need to deploy manualyl!
+> Note: When upgrading an existing Fly deployment to the non-root `appuser`
+> container, ensure any pre-existing `/data` volume directories previously
+> created by `root` are writable by `appuser`.
+
+### Wait, I need to deploy manually!
 
 We recommend you build it remotely. This happens by default when simply running. You can install `flyctl` with `brew install flyctl`:
 
@@ -513,9 +562,9 @@ If you're running into issues, you want to debug by ssh'ing into the machine.
 1. Download and install [Wireguard](https://www.wireguard.com/install/).
 2. Run `flyctl wireguard create` and use the output config for a new tunnel in Wireguard. Activate this tunnel.
 3. Run `flyctl ssh issue --agent` to populate a 24hr certificate in your local agent.
-4. RUn `flyctl ssh console --app mint-scraper-fly`
+4. Run `flyctl ssh console --app mint-scraper`
 
-For the last command, you can replace `mint-scraper-fly` with the name of the app. This will connect to a running instance of `mint-scraper-fly` using a basic shell. You can now debug to your heart's content.
+For the last command, you can replace `mint-scraper` with the name of the app. This will connect to a running instance of `mint-scraper` using a basic shell. You can now debug to your heart's content.
 
 
 # Version

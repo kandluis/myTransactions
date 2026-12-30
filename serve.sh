@@ -1,2 +1,2 @@
 #!/bin/bash
-python scraper.py --types=all
+exec python scraper.py --types=all

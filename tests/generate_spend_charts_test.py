@@ -175,7 +175,7 @@ def test_prepare_spend_data_fills_dates_and_rolls_by_calendar_day(
     ]
 
 
-def test_prepare_spend_data_uses_absolute_amounts_and_category_rules(
+def test_prepare_spend_data_uses_net_and_gross_amounts_with_category_rules(
     category_config: MonkeyPatch,
 ) -> None:
     spend = generate_spend_charts.prepare_spend_data(
@@ -183,10 +183,18 @@ def test_prepare_spend_data_uses_absolute_amounts_and_category_rules(
     )
 
     day_three = spend[spend["Date"] == pd.Timestamp("2026-01-03")]
-    totals = dict(zip(day_three["Category"], day_three["Spend"]))
-    assert totals["Food/Dining Coffee"] == 0.0
-    assert totals["Groceries"] == 20.0
-    assert totals["Shopping"] == 5.0
+    net_totals = dict(zip(day_three["Category"], day_three["Spend"]))
+    gross_totals = dict(
+        zip(day_three["Category"], day_three[generate_spend_charts.GROSS_SPEND_COLUMN])
+    )
+    refund_totals = dict(
+        zip(day_three["Category"], day_three[generate_spend_charts.REFUND_COLUMN])
+    )
+    assert net_totals["Food/Dining Coffee"] == 0.0
+    assert net_totals["Groceries"] == 20.0
+    assert net_totals["Shopping"] == -5.0
+    assert gross_totals["Shopping"] == 0.0
+    assert refund_totals["Shopping"] == 5.0
 
 
 def test_prepare_spend_data_filters_dates_and_categories(
@@ -280,11 +288,13 @@ def test_prepare_total_spend_data_rolls_display_and_raw(
 
     total = generate_spend_charts.prepare_total_spend_data(spend, window=2)
     final_day = total[total["Date"] == pd.Timestamp("2026-01-04")].iloc[0]
-    assert final_day[generate_spend_charts.ROLLING_SPEND_COLUMN] == 62.5
-    assert final_day[generate_spend_charts.RAW_ROLLING_SPEND_COLUMN] == 762.5
+    assert final_day[generate_spend_charts.ROLLING_SPEND_COLUMN] == 57.5
+    assert final_day[generate_spend_charts.RAW_ROLLING_SPEND_COLUMN] == 757.5
+    assert final_day[generate_spend_charts.GROSS_ROLLING_SPEND_COLUMN] == 60.0
+    assert final_day[generate_spend_charts.RAW_GROSS_ROLLING_SPEND_COLUMN] == 760.0
 
 
-def test_prepare_category_share_data_sums_to_100_for_non_zero_days(
+def test_prepare_category_share_data_clamps_negative_rolling_and_sums_to_100(
     category_config: MonkeyPatch,
 ) -> None:
     spend = generate_spend_charts.prepare_spend_data(
@@ -299,7 +309,9 @@ def test_prepare_category_share_data_sums_to_100_for_non_zero_days(
 
     assert day_three[generate_spend_charts.SHARE_PERCENT_COLUMN].sum() == 100.0
     groceries = day_three[day_three["Category"] == "Groceries"].iloc[0]
-    assert groceries[generate_spend_charts.SHARE_PERCENT_COLUMN] == 80.0
+    shopping = day_three[day_three["Category"] == "Shopping"].iloc[0]
+    assert groceries[generate_spend_charts.SHARE_PERCENT_COLUMN] == 100.0
+    assert shopping[generate_spend_charts.SHARE_PERCENT_COLUMN] == 0.0
     assert groceries[generate_spend_charts.ROLLING_SPEND_COLUMN] == 10.0
     assert groceries[generate_spend_charts.RAW_ROLLING_SPEND_COLUMN] == 10.0
 
@@ -335,7 +347,7 @@ def test_prepare_monthly_heatmap_data_uses_raw_spend(
         monthly["Category"] == "Shopping"
     )
     shopping = monthly[shopping_mask].iloc[0]
-    assert shopping[generate_spend_charts.SPEND_COLUMN] == 1505.0
+    assert shopping[generate_spend_charts.SPEND_COLUMN] == 1495.0
 
 
 def test_build_outlier_report_includes_capped_day_transactions(
@@ -420,3 +432,177 @@ def test_write_spend_chart_logs_and_writes_html(
     assert "Finished chart build" in messages
     assert output_path.exists()
     assert output_path.stat().st_size > 0
+
+
+def test_apply_category_rules_false_preserves_other_and_retains_outliers(
+    category_config: MonkeyPatch,
+) -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-01-01",
+                "Merchant": "Market",
+                "Amount": -500.0,
+                "Category": "Groceries",
+                "Account": "Checking",
+                "ID": "1",
+                "Description": "Market",
+            },
+            {
+                "Date": "2026-01-02",
+                "Merchant": "Coffee Shop",
+                "Amount": -200.0,
+                "Category": "Uncategorized",
+                "Account": "Checking",
+                "ID": "2",
+                "Description": "Coffee Shop",
+            },
+        ]
+    )
+    prepared = generate_spend_charts._prepare_transactions(txns, skip_cleanup=True)
+    grouped = generate_spend_charts._apply_top_n_category_grouping(prepared, 1)
+    assert set(grouped["Category"]) == {"Groceries", "Other"}
+
+    spend = generate_spend_charts.prepare_spend_data(
+        grouped,
+        top_n_categories=None,
+        skip_cleanup=True,
+        apply_category_rules=False,
+        cap_daily_spend=100.0,
+    )
+    assert set(spend["Category"]) == {"Groceries", "Other"}
+    outliers = generate_spend_charts.build_outlier_report(
+        grouped, spend, cap_daily_spend=100.0
+    )
+    assert set(outliers["ID"]) == {"1", "2"}
+
+
+def test_write_spend_chart_supports_dynamic_heatmap_row_without_crash(
+    tmp_path: Path, category_config: MonkeyPatch
+) -> None:
+    spend = generate_spend_charts.prepare_spend_data(
+        _outlier_txns(),
+        top_n_categories=None,
+        cap_daily_spend=100.0,
+        skip_cleanup=True,
+    )
+    output_path = tmp_path / "compact_heatmap.html"
+    generate_spend_charts.write_spend_chart(
+        spend,
+        output_path,
+        window=2,
+        include_total_spend=False,
+        include_category_share=False,
+        include_heatmap=True,
+    )
+    html_text = output_path.read_text()
+    assert "Monthly category spend" in html_text
+    assert 'name="viewport"' in html_text
+
+
+def test_write_spend_chart_embeds_kpis_accounts_and_xss_safe_explorer(
+    tmp_path: Path, category_config: MonkeyPatch
+) -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-01-01",
+                "Merchant": "<script>alert(1)</script>Gym",
+                "Amount": -50.0,
+                "Category": "Other",
+                "Account": "Checking",
+                "ID": "r1",
+                "Description": "Gym",
+            },
+            {
+                "Date": "2026-02-01",
+                "Merchant": "<script>alert(1)</script>Gym",
+                "Amount": -50.0,
+                "Category": "Other",
+                "Account": "Checking",
+                "ID": "r2",
+                "Description": "Gym",
+            },
+            {
+                "Date": "2026-03-03",
+                "Merchant": "<script>alert(1)</script>Gym",
+                "Amount": -60.0,
+                "Category": "Other",
+                "Account": "Checking",
+                "ID": "r3",
+                "Description": "Gym",
+            },
+        ]
+    )
+    prepared = generate_spend_charts._prepare_transactions(txns, skip_cleanup=True)
+    spend = generate_spend_charts.prepare_spend_data(
+        prepared,
+        window=7,
+        top_n_categories=None,
+        skip_cleanup=True,
+        apply_category_rules=False,
+        cap_daily_spend=55.0,
+    )
+    outliers = generate_spend_charts.build_outlier_report(
+        prepared, spend, cap_daily_spend=55.0
+    )
+    accounts = pd.DataFrame(
+        [
+            {"Name": "Checking", "Type": "Cash", "Balance": 5000.0},
+            {"Name": "Brokerage", "Type": "Stock", "Balance": 15000.0},
+            {"Name": "Card", "Type": "Credit", "Balance": 1200.0},
+        ]
+    )
+    output_path = tmp_path / "dashboard.html"
+    generate_spend_charts.write_spend_chart(
+        spend,
+        output_path,
+        window=7,
+        txns=prepared,
+        outlier_report=outliers,
+        accounts=accounts,
+    )
+    html_text = output_path.read_text()
+    assert "Net Worth &amp; Account Balances" in html_text
+    assert "$18,800.00" in html_text
+    assert "Month-to-Date Net Spend" in html_text
+    assert "Capped Net" in html_text
+    assert "Raw Gross" in html_text
+    assert "Price Increase" in html_text
+    assert "</script>Gym" not in html_text
+    assert "<\\/script>Gym" in html_text
+
+
+def test_load_transactions_from_sheets_uses_google_credentials_only(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    called = []
+
+    def fake_google_creds():
+        called.append("google")
+        return "creds"
+
+    class FakeWorksheet:
+        def get_as_df(self, numerize: bool = False) -> pd.DataFrame:
+            return _sample_txns()
+
+    class FakeSheet:
+        def worksheet_by_title(self, title: str) -> FakeWorksheet:
+            return FakeWorksheet()
+
+    class FakeClient:
+        def open(self, title: str) -> FakeSheet:
+            return FakeSheet()
+
+    monkeypatch.setattr(
+        generate_spend_charts.auth, "GetGoogleCredentials", fake_google_creds
+    )
+    monkeypatch.setattr(
+        generate_spend_charts.pygsheets,
+        "authorize",
+        lambda custom_credentials: FakeClient(),
+    )
+
+    df = generate_spend_charts.load_transactions_from_sheets()
+    assert called == ["google"]
+    assert len(df) == 3

@@ -137,8 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--sweep-compact-matrix",
         action="store_true",
         help=(
-            "Run the 2x2 matrix of include-total-spend and include-customdata "
-            "with the heatmap disabled."
+            "Run the 8-way (2x2x2) matrix of include-total-spend, "
+            "include-category-share, and include-customdata with heatmap disabled."
         ),
     )
     return parser

@@ -93,6 +93,21 @@ def load_transactions_from_sheet(sheet: pygsheets.Spreadsheet) -> pd.DataFrame:
     )
 
 
+def load_accounts_from_sheet(
+    sheet: pygsheets.Spreadsheet,
+) -> Optional[pd.DataFrame]:
+    """Load account balances from Google Sheets when available."""
+    try:
+        worksheet = sheet.worksheet_by_title(title=config.GLOBAL.RAW_ACCOUNTS_TITLE)
+        accounts = worksheet.get_as_df(numerize=False)
+    except Exception as exc:
+        logger.info("Could not load accounts snapshot from Sheets: %s", exc)
+        return None
+    if accounts.empty or "Balance" not in accounts.columns:
+        return None
+    return accounts
+
+
 def _existing_url_values(settings_ws: pygsheets.Worksheet) -> tuple[str, str]:
     values: list[str] = []
     for cell in STATUS_URL_VALUE_CELLS:
@@ -144,6 +159,7 @@ def generate_report_files(
     include_total_spend: bool = True,
     include_category_share: bool = True,
     include_customdata: bool = True,
+    accounts: Optional[pd.DataFrame] = None,
     job_id: Optional[str] = None,
 ) -> tuple[Path, Path]:
     """Generate the HTML spend report and outlier CSV under output_dir."""
@@ -188,6 +204,7 @@ def generate_report_files(
         window=window,
         top_n_categories=None,
         skip_cleanup=True,
+        apply_category_rules=False,
         cap_daily_spend=cap_daily_spend,
         auto_cap=auto_cap,
         job_id=job_id,
@@ -198,19 +215,6 @@ def generate_report_files(
         len(spend_data),
         spend_data["Date"].nunique() if not spend_data.empty else 0,
         _elapsed(spend_start),
-    )
-    chart_start = time.perf_counter()
-    generate_spend_charts.write_spend_chart(
-        spend_data,
-        report_path,
-        window=window,
-        include_heatmap=include_heatmap,
-        include_total_spend=include_total_spend,
-        include_category_share=include_category_share,
-        include_customdata=include_customdata,
-    )
-    _log(
-        job_id, "Wrote spend chart HTML to %s in %s", report_path, _elapsed(chart_start)
     )
     outlier_start = time.perf_counter()
     outlier_report = generate_spend_charts.build_outlier_report(
@@ -223,6 +227,22 @@ def generate_report_files(
         "Built outlier report with %d rows in %s",
         len(outlier_report),
         _elapsed(outlier_start),
+    )
+    chart_start = time.perf_counter()
+    generate_spend_charts.write_spend_chart(
+        spend_data,
+        report_path,
+        window=window,
+        include_heatmap=include_heatmap,
+        include_total_spend=include_total_spend,
+        include_category_share=include_category_share,
+        include_customdata=include_customdata,
+        txns=grouped_txns,
+        outlier_report=outlier_report,
+        accounts=accounts,
+    )
+    _log(
+        job_id, "Wrote spend chart HTML to %s in %s", report_path, _elapsed(chart_start)
     )
     outlier_write_start = time.perf_counter()
     generate_spend_charts.write_outlier_report(outlier_report, outlier_path)
@@ -272,6 +292,7 @@ def publish_spend_report(
     )
 
     try:
+        accounts: Optional[pd.DataFrame] = None
         if source == "sheets":
             stage_start = time.perf_counter()
             sheet = open_configured_spreadsheet()
@@ -284,6 +305,7 @@ def publish_spend_report(
                 len(txns),
                 _elapsed(stage_start),
             )
+            accounts = load_accounts_from_sheet(sheet)
         elif source == "csv":
             if input_path is None:
                 input_path = generate_spend_charts.DEFAULT_INPUT
@@ -300,6 +322,9 @@ def publish_spend_report(
             raise ValueError(f"Unsupported report source: {source}")
 
         stage_start = time.perf_counter()
+        extra_kwargs: dict[str, object] = {}
+        if accounts is not None:
+            extra_kwargs["accounts"] = accounts
         generate_report_files(
             txns,
             output_dir,
@@ -309,6 +334,7 @@ def publish_spend_report(
             include_category_share=include_category_share,
             include_customdata=include_customdata,
             job_id=job_id,
+            **extra_kwargs,  # type: ignore[arg-type]
         )
         _log(job_id, "Report generation finished in %s", _elapsed(stage_start))
         report_url = ""

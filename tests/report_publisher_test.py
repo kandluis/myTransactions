@@ -34,7 +34,12 @@ def _record_chart_call(
     include_total_spend: bool = True,
     include_category_share: bool = True,
     include_customdata: bool = True,
+    txns=None,
+    outlier_report=None,
+    accounts=None,
+    outlier_csv_url=None,
 ):
+    del txns, outlier_report, accounts, outlier_csv_url
     calls.append(
         "chart:"
         f"{output_path}:{len(spend_data)}:{window}:{include_heatmap}:"
@@ -320,3 +325,78 @@ def test_cli_publish_exits_nonzero_on_failed_result(
 
     with pytest.raises(SystemExit, match="boom"):
         publish_spend_report.main([])
+
+
+def test_cli_publish_redacts_token_in_log_output(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    succeeded = report_publisher.SpendReportResult(
+        report_url="https://example.test/reports/spend_profile.html?token=super-secret",
+        outlier_url="https://example.test/reports/outliers.csv?token=super-secret",
+        generated_at="2026-06-09T12:00:00+00:00",
+        status="success",
+        source="sheets",
+    )
+    monkeypatch.setattr(
+        publish_spend_report.report_publisher,
+        "publish_spend_report",
+        lambda **kwargs: succeeded,
+    )
+
+    with caplog.at_level("INFO"):
+        publish_spend_report.main([])
+
+    messages = "\n".join(record.message for record in caplog.records)
+    assert "super-secret" not in messages
+    assert "token=REDACTED" in messages
+
+
+def test_load_accounts_from_sheet_returns_none_when_unavailable() -> None:
+    sheet = MagicMock()
+    sheet.worksheet_by_title.side_effect = RuntimeError("missing tab")
+    assert report_publisher.load_accounts_from_sheet(sheet) is None
+
+
+def test_generate_report_files_passes_accounts_and_writes_atomically(
+    tmp_path: Path,
+) -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "Coffee Shop",
+                "Amount": -12.34,
+                "Category": "Food",
+                "Account": "Checking",
+                "ID": "txn-1",
+                "Description": "Morning coffee",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Book Store",
+                "Amount": -45.67,
+                "Category": "Books",
+                "Account": "Checking",
+                "ID": "txn-2",
+                "Description": "Books",
+            },
+        ]
+    )
+    accounts = pd.DataFrame(
+        [
+            {"Name": "Checking", "Type": "Cash", "Balance": 2500.0},
+            {"Name": "Card", "Type": "Credit", "Balance": 300.0},
+        ]
+    )
+
+    report_path, outlier_path = report_publisher.generate_report_files(
+        txns,
+        tmp_path,
+        accounts=accounts,
+    )
+
+    assert report_path.exists()
+    assert outlier_path.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    assert "$2,200.00" in report_path.read_text()

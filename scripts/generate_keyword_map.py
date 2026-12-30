@@ -8,16 +8,23 @@ Usage:
     pipenv run python scripts/generate_keyword_map.py
 """
 
-import re
 import csv
-from math import ceil
+import json
+import re
+import sys
 from collections import Counter, defaultdict
+from math import ceil
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import remote  # noqa: E402
+
 UNIQUE_MERCHANTS_FILE = PROJECT_ROOT / "data" / "unique_merchants.csv"
 EXACT_OVERRIDES_FILE = (
     PROJECT_ROOT / "data" / "merchant_category_overrides_2025_2026.yaml"
@@ -483,9 +490,31 @@ def load_exact_overrides() -> dict[str, str]:
     return data.get("MERCHANT_CATEGORY_OVERRIDES", {})
 
 
+_YAML_RESERVED_LITERALS = {
+    "y",
+    "yes",
+    "n",
+    "no",
+    "true",
+    "false",
+    "on",
+    "off",
+    "null",
+    "~",
+    ".inf",
+    "-.inf",
+    "+.inf",
+    ".nan",
+}
+_SAFE_PLAIN_YAML_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+
+
 def normalize(text: str) -> str:
-    """Lowercase and strip non-alphanumeric characters."""
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    """Normalize text consistently with remote._NormalizeMerchant."""
+    normalized = remote._NormalizeMerchant(text).lower().strip()
+    if normalized:
+        return normalized
+    return " ".join(re.sub(r"[^a-z0-9\s]", " ", text.lower()).split())
 
 
 def tokenize(merchant: str) -> list[str]:
@@ -506,12 +535,15 @@ def phrase_tokens(merchant: str) -> list[str]:
 def find_keyword_category(merchant: str, keyword_map: dict[str, str]) -> str | None:
     """Return the category found by keyword matching, if any."""
     merchant_norm = normalize(merchant)
+    if not merchant_norm:
+        return None
     for kw, cat in sorted(
         keyword_map.items(),
-        key=lambda item: len(normalize(item[0])),
+        key=lambda item: len(item[0]),
         reverse=True,
     ):
-        if normalize(kw) in merchant_norm:
+        kw_norm = normalize(kw)
+        if kw_norm and kw_norm in merchant_norm:
             return cat
     return None
 
@@ -533,58 +565,80 @@ def build_labeled_merchants(
     return labels
 
 
-def generate_dynamic_keywords(  # noqa: C901
+def _candidate_phrases(merchant: str) -> set[str]:
+    tokens = phrase_tokens(merchant)
+    phrases: set[str] = set()
+    for i in range(len(tokens)):
+        for phrase_len in (1, 2, 3):
+            if i + phrase_len <= len(tokens):
+                phrase = " ".join(tokens[i : i + phrase_len])
+                if len(normalize(phrase)) >= MIN_KEYWORD_LENGTH:
+                    phrases.add(phrase)
+    return phrases
+
+
+def _build_dynamic_candidates(
+    merchants: list[str],
+    labels: dict[str, str],
+    expanded_norms: set[str],
+) -> dict[str, tuple[str, set[str]]]:
+    normalized_merchants = {m: normalize(m) for m in merchants}
+    token_index: dict[str, set[str]] = defaultdict(set)
+    for merchant, norm_val in normalized_merchants.items():
+        for tok in norm_val.split():
+            token_index[tok].add(merchant)
+
+    candidates: dict[str, tuple[str, set[str]]] = {}
+    seen_phrase_norms: set[str] = set()
+    for merchant, category in labels.items():
+        for phrase in _candidate_phrases(merchant):
+            phrase_norm = normalize(phrase)
+            if (
+                not phrase_norm
+                or phrase_norm in expanded_norms
+                or phrase_norm in seen_phrase_norms
+            ):
+                continue
+            seen_phrase_norms.add(phrase_norm)
+            norm_tokens = phrase_norm.split()
+            pool = (
+                set.intersection(*(token_index[tok] for tok in norm_tokens))
+                if all(tok in token_index for tok in norm_tokens)
+                else set(merchants)
+            )
+            matched = {m for m in pool if phrase_norm in normalized_merchants[m]}
+            if len(matched) < MIN_DYNAMIC_KEYWORD_MERCHANTS:
+                continue
+            matched_categories = {labels.get(match) for match in matched}
+            if len(matched_categories) == 1 and category in matched_categories:
+                candidates[phrase] = (category, matched)
+    return candidates
+
+
+def generate_dynamic_keywords(
     keyword_map: dict[str, str],
     merchants: list[str],
     labels: dict[str, str],
 ) -> dict[str, str]:
     """Add unambiguous merchant-set keywords until target coverage is reached."""
     expanded = dict(keyword_map)
+    expanded_norms = {normalize(kw) for kw in expanded if normalize(kw)}
     covered = {
         merchant for merchant in merchants if find_keyword_category(merchant, expanded)
     }
-
-    candidates: dict[str, tuple[str, set[str]]] = {}
-    for merchant, category in labels.items():
-        tokens = phrase_tokens(merchant)
-        phrases: set[str] = set()
-        for i in range(len(tokens)):
-            for phrase_len in (1, 2, 3):
-                if i + phrase_len <= len(tokens):
-                    phrase = " ".join(tokens[i : i + phrase_len])
-                    if len(normalize(phrase)) >= MIN_KEYWORD_LENGTH:
-                        phrases.add(phrase)
-
-        for phrase in phrases:
-            phrase_norm = normalize(phrase)
-            if phrase_norm in {normalize(kw) for kw in expanded}:
-                continue
-            matched = {
-                known_merchant
-                for known_merchant in merchants
-                if phrase_norm in normalize(known_merchant)
-            }
-            if len(matched) < MIN_DYNAMIC_KEYWORD_MERCHANTS:
-                continue
-            matched_categories = {labels.get(match) for match in matched}
-            if (
-                matched
-                and len(matched_categories) == 1
-                and category in matched_categories
-            ):
-                candidates[phrase] = (category, matched)
+    candidates = _build_dynamic_candidates(merchants, labels, expanded_norms)
 
     target_count = ceil(len(merchants) * TARGET_KEYWORD_COVERAGE)
     while len(covered) < target_count:
         best: tuple[tuple[int, int], str, str, set[str]] | None = None
-        expanded_norms = {normalize(kw) for kw in expanded}
         for phrase, (category, matched) in candidates.items():
-            if normalize(phrase) in expanded_norms:
+            phrase_norm = normalize(phrase)
+            if phrase_norm in expanded_norms:
                 continue
             gain = len(matched - covered)
             if gain <= 0:
                 continue
-            score = (gain, len(normalize(phrase)))
+            score = (gain, len(phrase_norm))
             if best is None or score > best[0]:
                 best = (score, phrase, category, matched)
         if best is None:
@@ -592,6 +646,7 @@ def generate_dynamic_keywords(  # noqa: C901
 
         _score, phrase, category, matched = best
         expanded[phrase] = category
+        expanded_norms.add(normalize(phrase))
         covered |= matched
 
     return dict(sorted(expanded.items()))
@@ -657,8 +712,9 @@ def generate_keyword_map() -> dict[str, str]:
             continue
         derived[kw] = dominant_cat
 
-    # Merge: existing config and brand keywords take precedence over derived keywords.
-    keyword_map = {**derived, **BRAND_KEYWORDS, **load_config_map()}
+    # Merge: curated brand keywords always take precedence over stale config
+    # entries and derived keywords.
+    keyword_map = {**derived, **proposed, **BRAND_KEYWORDS}
 
     # Sort alphabetically for readability
     return dict(sorted(keyword_map.items()))
@@ -671,11 +727,15 @@ def compute_coverage(
 ) -> tuple[list[str], list[str]]:
     """Check how many merchants are matched by the keyword map."""
     exact_names = {normalize(merchant) for merchant in (exact_map or {})}
-    sorted_keywords = sorted(
-        keyword_map.items(),
-        key=lambda item: len(item[0]),
-        reverse=True,
-    )
+    sorted_keywords = [
+        kw_norm
+        for kw, _cat in sorted(
+            keyword_map.items(),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
+        if (kw_norm := normalize(kw))
+    ]
     matched: list[str] = []
     unmatched: list[str] = []
     for merchant in merchants:
@@ -683,29 +743,41 @@ def compute_coverage(
         if merchant_norm in exact_names:
             matched.append(merchant)
             continue
-        found = False
-        for kw, _cat in sorted_keywords:
-            if normalize(kw) in merchant_norm:
-                found = True
-                break
-        if found:
+        if any(kw_norm in merchant_norm for kw_norm in sorted_keywords):
             matched.append(merchant)
         else:
             unmatched.append(merchant)
     return matched, unmatched
 
 
+def _is_numeric_literal(value: str) -> bool:
+    try:
+        float(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _format_yaml_scalar(value: str) -> str:
+    """Safely format a YAML string scalar, quoting reserved/special values."""
+    if (
+        not value
+        or value != value.strip()
+        or value.lower() in _YAML_RESERVED_LITERALS
+        or _is_numeric_literal(value)
+        or not _SAFE_PLAIN_YAML_RE.match(value)
+    ):
+        return json.dumps(value)
+    return value
+
+
 def format_yaml_map_block(section_name: str, values: dict[str, str]) -> str:
     """Format a top-level string map section for config.yaml."""
-    lines = [f"{section_name}:"]
     if not values:
         return f"{section_name}: {{}}"
+    lines = [f"{section_name}:"]
     for key, cat in values.items():
-        key_str = f'"{key}"' if any(ch in key for ch in ":#{}[],&*?|<>=!%@`") else key
-        if "/" in cat:
-            lines.append(f'  {key_str}: "{cat}"')
-        else:
-            lines.append(f"  {key_str}: {cat}")
+        lines.append(f"  {_format_yaml_scalar(key)}: {_format_yaml_scalar(cat)}")
     return "\n".join(lines)
 
 
@@ -718,7 +790,7 @@ def replace_config_section(
     if re.search(pattern, content, flags=re.DOTALL | re.MULTILINE):
         return re.sub(
             pattern,
-            new_block,
+            lambda _match: new_block,
             content,
             count=1,
             flags=re.DOTALL | re.MULTILINE,

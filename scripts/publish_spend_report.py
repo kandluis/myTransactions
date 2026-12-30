@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,6 +17,26 @@ if str(PROJECT_ROOT) not in sys.path:
 import report_publisher  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+
+def redact_url_token(url: str) -> str:
+    """Return url with any token query parameter value redacted for logging."""
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    redacted_params = [
+        (key, "REDACTED" if key.lower() == "token" else value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+    ]
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            parts.path,
+            urlencode(redacted_params),
+            parts.fragment,
+        )
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,7 +94,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     logger.info("Wrote spend report to %s.", args.output_dir)
     if result.report_url:
-        logger.info("Report URL: %s", result.report_url)
+        logger.info("Report URL: %s", redact_url_token(result.report_url))
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ jobs:
 
       - name: Install clasp
         if: steps.auth.outputs.configured == 'true'
-        run: npm install --global @google/clasp@2.4.2
+        run: npm install --global @google/clasp@3.4.0
 
       - name: Compare local source with the bound script
         if: steps.auth.outputs.configured == 'true'

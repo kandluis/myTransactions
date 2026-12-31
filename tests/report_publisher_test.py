@@ -1,3 +1,4 @@
+import gzip
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -398,8 +399,12 @@ def test_generate_report_files_passes_accounts_and_writes_atomically(
 
     assert report_path.exists()
     assert outlier_path.exists()
+    gz_path = tmp_path / report_publisher.SPEND_REPORT_GZ_FILENAME
+    assert gz_path.exists()
     assert not list(tmp_path.glob("*.tmp"))
-    assert "$2,200.00" in report_path.read_text()
+    html_bytes = report_path.read_bytes()
+    assert b"$2,200.00" in html_bytes
+    assert gzip.decompress(gz_path.read_bytes()) == html_bytes
 
 
 def test_open_configured_spreadsheet_uses_spreadsheet_id_when_set(

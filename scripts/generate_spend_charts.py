@@ -7,7 +7,9 @@ import calendar
 import html
 import json
 import logging
+import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -18,6 +20,7 @@ import pandas as pd
 import plotly.graph_objects as go  # type: ignore[import-untyped]
 import pygsheets
 from plotly.subplots import make_subplots  # type: ignore[import-untyped]
+from plotly.utils import PlotlyJSONEncoder  # type: ignore[import-untyped]
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INPUT = Path("transactions_updated.csv")
 DEFAULT_OUTPUT = Path("spend_profile.html")
-DEFAULT_TOP_N_CATEGORIES = 10
+DEFAULT_TOP_N_CATEGORIES = 13
 SPEND_COLUMN = "Spend"
 GROSS_SPEND_COLUMN = "GrossSpend"
 REFUND_COLUMN = "Refund"
@@ -47,24 +50,50 @@ DAILY_CATEGORY_SPEND_COLUMN = "DailyCategorySpend"
 DAILY_TOTAL_SPEND_COLUMN = "DailyTotalSpend"
 CAP_ATTR = "cap_daily_spend"
 PLOTLY_COLORWAY = [
-    "#2563eb",
-    "#ef4444",
-    "#10b981",
-    "#8b5cf6",
-    "#f59e0b",
-    "#06b6d4",
-    "#ec4899",
-    "#84cc16",
-    "#f97316",
-    "#6366f1",
-    "#64748b",
+    "#1d5b49",
+    "#c45a3b",
+    "#3b6e8c",
+    "#c98a2e",
+    "#7b5e8b",
+    "#4f8a7c",
+    "#b34a5d",
+    "#6b7f3e",
+    "#d17a47",
+    "#4e5d82",
+    "#2e7d7b",
+    "#9e5b40",
+    "#8c7a3e",
+    "#9a9389",
 ]
+_HEATMAP_COLORSCALE = [
+    [0.0, "#f6f4ef"],
+    [0.12, "#e5efe9"],
+    [0.35, "#b7d7ca"],
+    [0.65, "#4f8a7c"],
+    [1.0, "#154638"],
+]
+_FAVICON_URI = (
+    "data:image/svg+xml,"
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='8' fill='%231d5b49'/%3E"
+    "%3Cpath d='M8 21l5-6 4 3 7-8' fill='none' stroke='%23fffefb' "
+    "stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E"
+    "%3C/svg%3E"
+)
+_MODE_LABELS = {
+    "capped_net": "Capped Net",
+    "raw_net": "Raw Net",
+    "capped_gross": "Capped Gross",
+    "raw_gross": "Raw Gross",
+}
 _CASH_ACCOUNT_TYPES = {"cash", "restricted cash", "checking", "savings", "depository"}
 _DEBT_ACCOUNT_TYPES = {"credit", "loan", "mortgage", "debt", "credit card"}
 _MAX_EXPLORER_OUTLIERS = 150
+_MAX_EMBEDDED_OUTLIERS = 2000
 _MAX_EXPLORER_MERCHANTS = 150
 _MAX_EXPLORER_OTHER = 100
 _MAX_EXPLORER_RECURRING = 80
+_OTHER_AUDIT_CATEGORIES = ("Other", "Services/Other", "Uncategorized")
 
 
 def _job_prefix(job_id: Optional[str]) -> str:
@@ -382,18 +411,34 @@ def prepare_monthly_heatmap_data(spend_data: pd.DataFrame) -> pd.DataFrame:
     """Aggregate daily category spend by calendar month."""
     if spend_data.empty:
         return pd.DataFrame(
-            columns=["Month", "Category", SPEND_COLUMN, DISPLAY_SPEND_COLUMN]
+            columns=[
+                "Month",
+                "Category",
+                SPEND_COLUMN,
+                DISPLAY_SPEND_COLUMN,
+                GROSS_SPEND_COLUMN,
+                DISPLAY_GROSS_SPEND_COLUMN,
+            ]
         )
 
     monthly = spend_data.copy()
     monthly["Month"] = monthly["Date"].dt.to_period("M").dt.to_timestamp()
-    return (
-        monthly.groupby(["Month", "Category"], as_index=False)[
-            [SPEND_COLUMN, DISPLAY_SPEND_COLUMN]
-        ]
+    cols = [SPEND_COLUMN, DISPLAY_SPEND_COLUMN]
+    for optional_col in (GROSS_SPEND_COLUMN, DISPLAY_GROSS_SPEND_COLUMN):
+        if optional_col in monthly.columns:
+            cols.append(optional_col)
+    aggregated = (
+        monthly.groupby(["Month", "Category"], as_index=False)[cols]
         .sum()
         .sort_values(["Category", "Month"])
     )
+    if GROSS_SPEND_COLUMN not in aggregated.columns:
+        aggregated[GROSS_SPEND_COLUMN] = aggregated[SPEND_COLUMN].clip(lower=0.0)
+    if DISPLAY_GROSS_SPEND_COLUMN not in aggregated.columns:
+        aggregated[DISPLAY_GROSS_SPEND_COLUMN] = aggregated[DISPLAY_SPEND_COLUMN].clip(
+            lower=0.0
+        )
+    return aggregated
 
 
 def prepare_total_spend_data(spend_data: pd.DataFrame, *, window: int) -> pd.DataFrame:
@@ -833,6 +878,10 @@ def detect_recurring_charges(txns: Optional[pd.DataFrame]) -> list[dict[str, Any
     return results[:_MAX_EXPLORER_RECURRING]
 
 
+def _outlier_excess(amount: float, cap: Optional[float]) -> float:
+    return round(max(0.0, amount - float(cap)) if cap is not None else 0.0, 2)
+
+
 def _build_outlier_explorer_rows(
     spend_data: pd.DataFrame,
     outlier_report: Optional[pd.DataFrame],
@@ -840,10 +889,15 @@ def _build_outlier_explorer_rows(
     cap = spend_data.attrs.get(CAP_ATTR)
     if outlier_report is not None and not outlier_report.empty:
         rows: list[dict[str, Any]] = []
+        has_gross = GROSS_SPEND_COLUMN in outlier_report.columns
         grouped = outlier_report.groupby(["Date", "Category"], sort=False)
         for (date_val, category), group in grouped:
             daily_spend = float(group[DAILY_CATEGORY_SPEND_COLUMN].iloc[0])
-            excess = max(0.0, daily_spend - float(cap)) if cap is not None else 0.0
+            daily_gross = (
+                float(group[GROSS_SPEND_COLUMN].sum())
+                if has_gross
+                else max(0.0, daily_spend)
+            )
             top_merchants = (
                 group.groupby("Merchant")[SPEND_COLUMN]
                 .sum()
@@ -857,34 +911,44 @@ def _build_outlier_explorer_rows(
                     "date": pd.Timestamp(str(date_val)).strftime("%Y-%m-%d"),
                     "category": str(category),
                     "daily_spend": round(daily_spend, 2),
-                    "excess": round(excess, 2),
+                    "daily_gross": round(daily_gross, 2),
+                    "excess": _outlier_excess(daily_spend, cap),
+                    "excess_gross": _outlier_excess(daily_gross, cap),
                     "merchants": ", ".join(top_merchants),
                     "txn_count": int(len(group)),
                 }
             )
         rows.sort(key=lambda item: (-item["daily_spend"], item["date"]))
-        return rows[:_MAX_EXPLORER_OUTLIERS]
+        return rows[:_MAX_EMBEDDED_OUTLIERS]
 
     if spend_data.empty:
         return []
     capped = spend_data[spend_data[CAPPED_COLUMN]]
     if capped.empty:
         return []
-    fallback_rows = [
-        {
-            "date": pd.Timestamp(row["Date"]).strftime("%Y-%m-%d"),
-            "category": str(row["Category"]),
-            "daily_spend": round(float(row[SPEND_COLUMN]), 2),
-            "excess": round(
-                max(0.0, float(row[SPEND_COLUMN]) - float(cap)) if cap else 0.0, 2
-            ),
-            "merchants": "",
-            "txn_count": 1,
-        }
-        for _, row in capped.sort_values(SPEND_COLUMN, ascending=False)
-        .head(_MAX_EXPLORER_OUTLIERS)
+    has_gross = GROSS_SPEND_COLUMN in spend_data.columns
+    fallback_rows = []
+    for _, row in (
+        capped.sort_values(SPEND_COLUMN, ascending=False)
+        .head(_MAX_EMBEDDED_OUTLIERS)
         .iterrows()
-    ]
+    ):
+        daily_spend = float(row[SPEND_COLUMN])
+        daily_gross = (
+            float(row[GROSS_SPEND_COLUMN]) if has_gross else max(0.0, daily_spend)
+        )
+        fallback_rows.append(
+            {
+                "date": pd.Timestamp(row["Date"]).strftime("%Y-%m-%d"),
+                "category": str(row["Category"]),
+                "daily_spend": round(daily_spend, 2),
+                "daily_gross": round(daily_gross, 2),
+                "excess": _outlier_excess(daily_spend, cap),
+                "excess_gross": _outlier_excess(daily_gross, cap),
+                "merchants": "",
+                "txn_count": 1,
+            }
+        )
     return fallback_rows
 
 
@@ -895,7 +959,7 @@ def _build_merchant_rows(
         return []
     frame = txns.copy()
     if only_other:
-        frame = frame[frame["Category"].isin({"Other", "Uncategorized"})]
+        frame = frame[frame["Category"].isin(set(_OTHER_AUDIT_CATEGORIES))]
     if frame.empty:
         return []
     grouped = (
@@ -923,12 +987,67 @@ def _build_merchant_rows(
     ]
 
 
+def _build_merchant_daily_table(txns: Optional[pd.DataFrame]) -> dict[str, Any]:
+    """Build compact dictionary-encoded daily merchant aggregates for filtering."""
+    empty: dict[str, Any] = {"dates": [], "merchants": [], "categories": [], "rows": []}
+    if txns is None or txns.empty:
+        return empty
+    required = {"Date", "Merchant", "Category", SPEND_COLUMN}
+    if not required.issubset(txns.columns):
+        return empty
+
+    frame = txns.copy()
+    frame["_date_str"] = pd.to_datetime(frame["Date"]).dt.strftime("%Y-%m-%d")
+    frame["_merchant_str"] = frame["Merchant"].astype(str)
+    frame["_category_str"] = frame["Category"].astype(str)
+    if GROSS_SPEND_COLUMN not in frame.columns:
+        frame[GROSS_SPEND_COLUMN] = frame[SPEND_COLUMN].clip(lower=0.0)
+
+    grouped = frame.groupby(
+        ["_date_str", "_merchant_str", "_category_str"], as_index=False
+    ).agg(
+        txn_count=(SPEND_COLUMN, "size"),
+        net_spend=(SPEND_COLUMN, "sum"),
+        gross_spend=(GROSS_SPEND_COLUMN, "sum"),
+    )
+    dates = sorted(grouped["_date_str"].unique().tolist())
+    merchants = sorted(grouped["_merchant_str"].unique().tolist())
+    categories = sorted(grouped["_category_str"].unique().tolist())
+    date_idx = {val: idx for idx, val in enumerate(dates)}
+    merchant_idx = {val: idx for idx, val in enumerate(merchants)}
+    cat_idx = {val: idx for idx, val in enumerate(categories)}
+    rows = [
+        [
+            date_idx[d],
+            merchant_idx[m],
+            cat_idx[c],
+            int(cnt),
+            round(float(net_val), 2),
+            round(float(gross_val), 2),
+        ]
+        for d, m, c, cnt, net_val, gross_val in zip(
+            grouped["_date_str"],
+            grouped["_merchant_str"],
+            grouped["_category_str"],
+            grouped["txn_count"],
+            grouped["net_spend"],
+            grouped["gross_spend"],
+        )
+    ]
+    return {
+        "dates": dates,
+        "merchants": merchants,
+        "categories": categories,
+        "rows": rows,
+    }
+
+
 def build_explorer_payload(
     spend_data: pd.DataFrame,
     *,
     txns: Optional[pd.DataFrame] = None,
     outlier_report: Optional[pd.DataFrame] = None,
-) -> dict[str, list[dict[str, Any]]]:
+) -> dict[str, Any]:
     """Build bounded JSON-serializable tables for the client-side drill-down UI."""
     return {
         "outliers": _build_outlier_explorer_rows(spend_data, outlier_report),
@@ -939,6 +1058,7 @@ def build_explorer_payload(
             txns, only_other=True, limit=_MAX_EXPLORER_OTHER
         ),
         "recurring": detect_recurring_charges(txns),
+        "merchant_daily": _build_merchant_daily_table(txns),
     }
 
 
@@ -972,26 +1092,47 @@ def _outlier_day_details(
     }
 
 
+def _trace_x_and_shared_flag(
+    series: pd.Series, shared_dates: list[str]
+) -> tuple[list[str], bool]:
+    formatted = _format_dates(series)
+    if len(shared_dates) >= 2 and formatted == shared_dates:
+        return shared_dates, True
+    return formatted, False
+
+
 def _add_total_spend_trace(
-    fig: go.Figure, total_spend: pd.DataFrame, *, include_customdata: bool
+    fig: go.Figure,
+    total_spend: pd.DataFrame,
+    *,
+    include_customdata: bool,
+    shared_dates: list[str],
+    shared_x_traces: list[int],
 ) -> None:
-    hovertemplate = "Displayed rolling spend: $%{y:,.2f}<extra>Total rolling</extra>"
+    hovertemplate = (
+        "Displayed rolling spend: $%{y:,.2f}/day<extra>Total rolling</extra>"
+    )
     trace_kwargs: dict[str, object] = {}
     if include_customdata:
         trace_kwargs["customdata"] = _round_series(
             total_spend[RAW_ROLLING_SPEND_COLUMN]
         )
         hovertemplate = (
-            "Displayed rolling spend: $%{y:,.2f}<br>"
-            "Raw rolling spend: $%{customdata:,.2f}<extra>Total rolling</extra>"
+            "Displayed rolling spend: $%{y:,.2f}/day<br>"
+            "Raw rolling spend: $%{customdata:,.2f}/day<extra>Total rolling</extra>"
         )
+    x_vals, is_shared = _trace_x_and_shared_flag(total_spend["Date"], shared_dates)
+    if is_shared:
+        shared_x_traces.append(len(fig.data))
     fig.add_trace(
         go.Scatter(
-            x=_format_dates(total_spend["Date"]),
+            x=x_vals,
             y=_round_series(total_spend[ROLLING_SPEND_COLUMN]),
             mode="lines",
             name="Total rolling spend",
-            line={"color": "#1d4ed8", "width": 2.2},
+            fill="tozeroy",
+            fillcolor="rgba(29, 91, 73, 0.06)",
+            line={"color": "#1d5b49", "width": 2.2},
             hovertemplate=hovertemplate,
             **trace_kwargs,
         ),
@@ -1050,10 +1191,10 @@ def _add_outlier_markers(
             mode="markers",
             name="Capped/outlier days",
             marker={
-                "color": "#dc2626",
-                "size": 7,
-                "symbol": "diamond",
-                "line": {"color": "#ffffff", "width": 1},
+                "color": "rgba(166, 58, 43, 0.22)",
+                "size": 5,
+                "symbol": "circle",
+                "line": {"color": "#a63a2b", "width": 1.3},
             },
             text=hover_texts,
             hovertemplate="%{text}<extra>Outlier day</extra>",
@@ -1065,10 +1206,17 @@ def _add_outlier_markers(
 
 
 def _category_colors(categories: list[str]) -> dict[str, str]:
-    return {
-        category: PLOTLY_COLORWAY[index % len(PLOTLY_COLORWAY)]
-        for index, category in enumerate(categories)
-    }
+    non_other_palette = PLOTLY_COLORWAY[:-1]
+    other_color = PLOTLY_COLORWAY[-1]
+    colors: dict[str, str] = {}
+    color_index = 0
+    for category in categories:
+        if category == "Other":
+            colors[category] = other_color
+        else:
+            colors[category] = non_other_palette[color_index % len(non_other_palette)]
+            color_index += 1
+    return colors
 
 
 def _add_category_area_traces(
@@ -1078,29 +1226,27 @@ def _add_category_area_traces(
     category_colors: dict[str, str],
     *,
     row: int,
-    include_customdata: bool,
+    shared_dates: list[str],
+    shared_x_traces: list[int],
 ) -> None:
     for category in categories:
         category_data = spend_data[spend_data["Category"] == category]
-        hovertemplate = "$%{y:,.2f}<extra>%{fullData.name}</extra>"
-        trace_kwargs: dict[str, object] = {}
-        if include_customdata:
-            hovertemplate = (
-                "$%{y:,.2f} (capped: %{customdata})<extra>%{fullData.name}</extra>"
-            )
-            trace_kwargs["customdata"] = category_data[CAPPED_COLUMN].tolist()
+        x_vals, is_shared = _trace_x_and_shared_flag(
+            category_data["Date"], shared_dates
+        )
+        if is_shared:
+            shared_x_traces.append(len(fig.data))
         fig.add_trace(
             go.Scatter(
-                x=_format_dates(category_data["Date"]),
+                x=x_vals,
                 y=_round_series(category_data[ROLLING_SPEND_COLUMN]),
                 mode="lines",
                 stackgroup="category_spend",
                 hoveron="points+fills",
                 name=category,
                 legendgroup=category,
-                line={"color": category_colors[category], "width": 1.2},
-                hovertemplate=hovertemplate,
-                **trace_kwargs,
+                line={"color": category_colors[category], "width": 1.1},
+                hovertemplate="$%{y:,.2f}/day<extra>%{fullData.name}</extra>",
             ),
             row=row,
             col=1,
@@ -1114,12 +1260,19 @@ def _add_category_share_traces(
     category_colors: dict[str, str],
     *,
     row: int,
+    shared_dates: list[str],
+    shared_x_traces: list[int],
 ) -> None:
     for category in categories:
         category_data = share_data[share_data["Category"] == category]
+        x_vals, is_shared = _trace_x_and_shared_flag(
+            category_data["Date"], shared_dates
+        )
+        if is_shared:
+            shared_x_traces.append(len(fig.data))
         fig.add_trace(
             go.Scatter(
-                x=_format_dates(category_data["Date"]),
+                x=x_vals,
                 y=_round_series(category_data[SHARE_PERCENT_COLUMN]),
                 mode="lines",
                 stackgroup="category_share",
@@ -1136,50 +1289,129 @@ def _add_category_share_traces(
         )
 
 
-def _add_monthly_heatmap(
-    fig: go.Figure, monthly_spend: pd.DataFrame, *, row: int
-) -> None:
-    if monthly_spend.empty:
-        return
+def _pivot_monthly_mode(
+    monthly_spend: pd.DataFrame,
+    category_order: list[str],
+    column: str,
+) -> pd.DataFrame:
+    return (
+        monthly_spend.pivot(index="Category", columns="Month", values=column)
+        .reindex(category_order)
+        .fillna(0.0)
+        .round(2)
+    )
 
+
+def _build_heatmap_payload(
+    monthly_spend: pd.DataFrame,
+) -> Optional[dict[str, Any]]:
+    """Build JSON-serializable monthly matrices across modes for client filtering."""
+    if monthly_spend.empty:
+        return None
     category_order = (
         monthly_spend.groupby("Category")[SPEND_COLUMN]
         .sum()
         .sort_values(ascending=False)
         .index.tolist()
     )
-    displayed = (
-        monthly_spend.pivot(
-            index="Category", columns="Month", values=DISPLAY_SPEND_COLUMN
-        )
-        .reindex(category_order)
-        .fillna(0.0)
-        .round(2)
+    capped_net = _pivot_monthly_mode(
+        monthly_spend, category_order, DISPLAY_SPEND_COLUMN
     )
-    uncapped = (
-        monthly_spend.pivot(index="Category", columns="Month", values=SPEND_COLUMN)
-        .reindex(category_order)
-        .fillna(0.0)
-        .round(2)
+    raw_net = _pivot_monthly_mode(monthly_spend, category_order, SPEND_COLUMN)
+    gross_col = (
+        GROSS_SPEND_COLUMN
+        if GROSS_SPEND_COLUMN in monthly_spend.columns
+        else SPEND_COLUMN
     )
-    month_labels = [pd.Timestamp(m).strftime("%Y-%m") for m in displayed.columns]
+    capped_gross_col = (
+        DISPLAY_GROSS_SPEND_COLUMN
+        if DISPLAY_GROSS_SPEND_COLUMN in monthly_spend.columns
+        else DISPLAY_SPEND_COLUMN
+    )
+    capped_gross = _pivot_monthly_mode(monthly_spend, category_order, capped_gross_col)
+    raw_gross = _pivot_monthly_mode(monthly_spend, category_order, gross_col)
+    month_labels = [pd.Timestamp(m).strftime("%Y-%m") for m in capped_net.columns]
+    return {
+        "months": month_labels,
+        "categories": capped_net.index.tolist(),
+        "modes": {
+            "capped_net": capped_net.values.tolist(),
+            "raw_net": raw_net.values.tolist(),
+            "capped_gross": capped_gross.values.tolist(),
+            "raw_gross": raw_gross.values.tolist(),
+        },
+    }
+
+
+def _compute_heatmap_zmax(matrix: list[list[float]]) -> float:
+    """Return a robust 97th-percentile upper color bound across positive values."""
+    positives = sorted(
+        float(val)
+        for row in matrix
+        for val in row
+        if val is not None and math.isfinite(float(val)) and float(val) > 0
+    )
+    if not positives:
+        return 1.0
+    pos = 0.97 * (len(positives) - 1)
+    low = int(math.floor(pos))
+    high = min(len(positives) - 1, low + 1)
+    zmax = positives[low] + (pos - low) * (positives[high] - positives[low])
+    return round(max(1.0, zmax), 2)
+
+
+def _heatmap_colorbar_config(fig: go.Figure, *, row: int) -> dict[str, Any]:
+    axis_obj = getattr(fig.layout, _row_axis_layout_name(row, "y"), None)
+    domain = getattr(axis_obj, "domain", None)
+    if domain and len(domain) == 2:
+        y0, y1 = float(domain[0]), float(domain[1])
+        cb_len = round(max(0.12, y1 - y0), 3)
+        cb_y = round((y0 + y1) / 2.0, 3)
+    else:
+        cb_len = 0.22
+        cb_y = 0.11
+    return {
+        "title": {"text": "Monthly $", "font": {"size": 11, "color": "#6e685f"}},
+        "len": cb_len,
+        "y": cb_y,
+        "yanchor": "middle",
+        "thickness": 12,
+        "outlinewidth": 0,
+        "tickprefix": "$",
+        "tickfont": {"size": 10, "color": "#6e685f"},
+    }
+
+
+def _add_monthly_heatmap(
+    fig: go.Figure, monthly_spend: pd.DataFrame, *, row: int
+) -> Optional[int]:
+    payload = _build_heatmap_payload(monthly_spend)
+    if payload is None:
+        return None
+
+    z_values = payload["modes"]["capped_net"]
+    zmax = _compute_heatmap_zmax(z_values)
+    trace_idx = len(fig.data)
     fig.add_trace(
         go.Heatmap(
-            x=month_labels,
-            y=displayed.index.tolist(),
-            z=displayed.values.tolist(),
-            customdata=uncapped.values.tolist(),
-            colorscale="YlGnBu",
-            colorbar={"title": "Monthly $", "len": 0.22, "y": 0.1},
+            x=payload["months"],
+            y=payload["categories"],
+            z=z_values,
+            zmin=0,
+            zmax=zmax,
+            customdata=payload["modes"]["raw_net"],
+            colorscale=_HEATMAP_COLORSCALE,
+            colorbar=_heatmap_colorbar_config(fig, row=row),
             hovertemplate=(
                 "%{x} · %{y}<br>"
-                "Displayed monthly spend: $%{z:,.2f}<br>"
-                "Uncapped monthly spend: $%{customdata:,.2f}<extra></extra>"
+                "Capped Net monthly spend: $%{z:,.2f}<br>"
+                "Raw Net monthly spend: $%{customdata:,.2f}<extra></extra>"
             ),
         ),
         row=row,
         col=1,
     )
+    return trace_idx
 
 
 def _build_subplot_spec(
@@ -1226,7 +1458,36 @@ def _build_subplot_spec(
     return titles, heights, row_map
 
 
-def _build_mode_updatemenus(
+def _mode_specs(spend_data: pd.DataFrame) -> list[tuple[str, str]]:
+    has_gross = (
+        GROSS_ROLLING_SPEND_COLUMN in spend_data.columns
+        and RAW_GROSS_ROLLING_SPEND_COLUMN in spend_data.columns
+    )
+    specs = [
+        ("capped_net", ROLLING_SPEND_COLUMN),
+        ("raw_net", RAW_ROLLING_SPEND_COLUMN),
+    ]
+    if has_gross:
+        specs.extend(
+            [
+                ("capped_gross", GROSS_ROLLING_SPEND_COLUMN),
+                ("raw_gross", RAW_GROSS_ROLLING_SPEND_COLUMN),
+            ]
+        )
+    return specs
+
+
+def _dedupe_mode_series(
+    values: list[Optional[float]],
+    prior_series: dict[str, list[Optional[float]]],
+) -> Any:
+    for ref_key, ref_vals in prior_series.items():
+        if values == ref_vals:
+            return None if ref_key == "capped_net" else ref_key
+    return values
+
+
+def _build_mode_y_payload(
     *,
     total_spend: pd.DataFrame,
     spend_data: pd.DataFrame,
@@ -1235,66 +1496,36 @@ def _build_mode_updatemenus(
     total_trace_idx: Optional[int],
     marker_trace_idx: Optional[int],
     category_trace_indices: list[int],
-) -> list[dict[str, Any]]:
-    """Build client-side Plotly buttons toggling Capped/Raw and Net/Gross spend."""
-    has_gross = (
-        GROSS_ROLLING_SPEND_COLUMN in spend_data.columns
-        and RAW_GROSS_ROLLING_SPEND_COLUMN in spend_data.columns
-    )
-    modes = [
-        ("Capped Net", ROLLING_SPEND_COLUMN),
-        ("Raw Net", RAW_ROLLING_SPEND_COLUMN),
-    ]
-    if has_gross:
-        modes.extend(
-            [
-                ("Capped Gross", GROSS_ROLLING_SPEND_COLUMN),
-                ("Raw Gross", RAW_GROSS_ROLLING_SPEND_COLUMN),
-            ]
-        )
-
+) -> tuple[list[int], dict[str, list[Any]]]:
+    """Build compact alternate-mode y arrays without duplicating Capped Net."""
     trace_indices: list[int] = []
+    frames: list[pd.DataFrame] = []
     if total_trace_idx is not None:
         trace_indices.append(total_trace_idx)
-    if marker_trace_idx is not None:
+        frames.append(total_spend)
+    if marker_trace_idx is not None and marker_df is not None:
         trace_indices.append(marker_trace_idx)
-    trace_indices.extend(category_trace_indices)
+        frames.append(marker_df)
+    for cat, idx in zip(categories, category_trace_indices):
+        trace_indices.append(idx)
+        frames.append(spend_data[spend_data["Category"] == cat])
     if not trace_indices:
-        return []
+        return [], {}
 
-    by_category = {cat: spend_data[spend_data["Category"] == cat] for cat in categories}
-    buttons: list[dict[str, Any]] = []
-    for label, col_name in modes:
-        y_values: list[list[Optional[float]]] = []
-        if total_trace_idx is not None:
-            y_values.append(_round_series(total_spend[col_name]))
-        if marker_trace_idx is not None and marker_df is not None:
-            y_values.append(_round_series(marker_df[col_name]))
-        for cat in categories:
-            y_values.append(_round_series(by_category[cat][col_name]))
-        buttons.append(
-            {
-                "label": label,
-                "method": "restyle",
-                "args": [{"y": y_values}, trace_indices],
-            }
-        )
-
-    return [
-        {
-            "type": "buttons",
-            "direction": "right",
-            "x": 0.0,
-            "xanchor": "left",
-            "y": 1.07,
-            "yanchor": "top",
-            "showactive": True,
-            "bgcolor": "#f1f5f9",
-            "bordercolor": "#cbd5e1",
-            "font": {"size": 12},
-            "buttons": buttons,
+    specs = _mode_specs(spend_data)
+    alt_modes = specs[1:]
+    mode_y: dict[str, list[Any]] = {mode_key: [] for mode_key, _ in alt_modes}
+    for frame in frames:
+        prior: dict[str, list[Optional[float]]] = {
+            "capped_net": _round_series(frame[ROLLING_SPEND_COLUMN])
         }
-    ]
+        for mode_key, col_name in alt_modes:
+            vals = _round_series(frame[col_name])
+            encoded = _dedupe_mode_series(vals, prior)
+            mode_y[mode_key].append(encoded)
+            if isinstance(encoded, list):
+                prior[mode_key] = vals
+    return trace_indices, mode_y
 
 
 def _daily_date_bounds(spend_data: pd.DataFrame) -> Optional[tuple[str, str]]:
@@ -1314,6 +1545,8 @@ def _configure_daily_xaxes(
     fig: go.Figure,
     daily_rows: list[int],
     date_bounds: Optional[tuple[str, str]],
+    *,
+    range_selector_y: float,
 ) -> None:
     if not daily_rows:
         return
@@ -1327,9 +1560,15 @@ def _configure_daily_xaxes(
                 {"count": 3, "label": "3Y", "step": "year", "stepmode": "backward"},
                 {"step": "all", "label": "All"},
             ],
-            "bgcolor": "#f8fafc",
-            "activecolor": "#dbeafe",
-            "font": {"size": 11},
+            "x": 0.0,
+            "xanchor": "left",
+            "y": range_selector_y,
+            "yanchor": "bottom",
+            "bgcolor": "#f1eee7",
+            "activecolor": "#d9eae3",
+            "bordercolor": "#e4dfd5",
+            "borderwidth": 1,
+            "font": {"color": "#1c1917", "size": 11},
         }
     }
     if date_bounds is not None:
@@ -1349,32 +1588,72 @@ def _configure_chart_layout(
     row_map: dict[str, Optional[int]],
     *,
     num_rows: int,
-    updatemenus: list[dict[str, Any]],
+    categories: list[str],
     date_bounds: Optional[tuple[str, str]] = None,
 ) -> None:
-    height = max(520, num_rows * 310)
+    has_heatmap = row_map["heatmap"] is not None
+    max_cat_len = max((len(str(c)) for c in categories), default=0)
+    margin_l = min(220, max(172, max_cat_len * 7 + 20)) if has_heatmap else 76
+    margin_r = 78 if has_heatmap else 28
+    margin_t = 148
+    margin_b = 52
+    height = max(560, num_rows * 320 + 60)
+    plot_height = max(240, height - margin_t - margin_b)
+    range_selector_y = round(1.0 + (28.0 / plot_height), 4)
+    legend_y = round(1.0 + (66.0 / plot_height), 4)
+
     fig.update_layout(
+        template="none",
         hovermode="x unified",
         height=height,
-        margin={"l": 64, "r": 24, "t": 96, "b": 48},
-        paper_bgcolor="#ffffff",
-        plot_bgcolor="#fafcff",
-        font={"family": "Inter, -apple-system, BlinkMacSystemFont, sans-serif"},
+        margin={"l": margin_l, "r": margin_r, "t": margin_t, "b": margin_b},
+        paper_bgcolor="#fffefb",
+        plot_bgcolor="#fffefb",
+        font={
+            "family": (
+                '-apple-system, BlinkMacSystemFont, "SF Pro Text", '
+                '"Segoe UI", system-ui, sans-serif'
+            ),
+            "color": "#1c1917",
+            "size": 12,
+        },
+        hoverlabel={
+            "bgcolor": "#fffefb",
+            "bordercolor": "#cec7ba",
+            "font": {"color": "#1c1917", "size": 12},
+        },
         legend={
             "orientation": "h",
             "yanchor": "bottom",
-            "y": 1.08,
-            "xanchor": "right",
-            "x": 1.0,
-            "font": {"size": 11},
+            "y": legend_y,
+            "xanchor": "left",
+            "x": 0.0,
+            "bgcolor": "rgba(255,254,251,0)",
+            "font": {"size": 11, "color": "#44403c"},
         },
-        updatemenus=updatemenus,
+    )
+    fig.update_annotations(font={"size": 13, "color": "#1c1917"})
+    fig.update_xaxes(
+        gridcolor="#ede9e0",
+        zerolinecolor="#d8d2c6",
+        linecolor="#e4dfd5",
+        tickfont={"color": "#6e685f", "size": 11},
+        title_font={"color": "#6e685f", "size": 11},
+    )
+    fig.update_yaxes(
+        gridcolor="#ede9e0",
+        zerolinecolor="#d8d2c6",
+        linecolor="#e4dfd5",
+        tickfont={"color": "#6e685f", "size": 11},
+        title_font={"color": "#6e685f", "size": 11},
     )
 
     daily_rows = [
         r for r in (row_map["total"], row_map["category"], row_map["share"]) if r
     ]
-    _configure_daily_xaxes(fig, daily_rows, date_bounds)
+    _configure_daily_xaxes(
+        fig, daily_rows, date_bounds, range_selector_y=range_selector_y
+    )
 
     if row_map["total"] is not None:
         fig.update_yaxes(
@@ -1397,10 +1676,17 @@ def _configure_chart_layout(
             matches=None,
             title_text="Month",
             showticklabels=True,
+            showgrid=False,
             row=row_map["heatmap"],
             col=1,
         )
-        fig.update_yaxes(autorange="reversed", row=row_map["heatmap"], col=1)
+        fig.update_yaxes(
+            autorange="reversed",
+            showgrid=False,
+            tickfont={"color": "#1c1917", "size": 11},
+            row=row_map["heatmap"],
+            col=1,
+        )
 
 
 def _fmt_money(value: Optional[float]) -> str:
@@ -1410,14 +1696,22 @@ def _fmt_money(value: Optional[float]) -> str:
     return f"{sign}${abs(value):,.2f}"
 
 
-def _render_delta_pill(current: float, baseline: Optional[float], label: str) -> str:
+def _format_human_date(iso_date: str) -> str:
+    try:
+        ts = pd.Timestamp(iso_date)
+        return f"{ts.strftime('%b')} {ts.day}, {ts.year}"
+    except Exception:
+        return iso_date
+
+
+def _render_delta_inline(current: float, baseline: Optional[float], label: str) -> str:
     if baseline is None or abs(baseline) < 1.0:
-        return f'<span class="pill neutral">{html.escape(label)}: —</span>'
+        return f'<span class="delta neutral">{html.escape(label)} —</span>'
     delta_pct = ((current - baseline) / abs(baseline)) * 100.0
     css_cls = "up" if delta_pct > 2 else ("down" if delta_pct < -2 else "neutral")
     sign = "+" if delta_pct > 0 else ""
     return (
-        f'<span class="pill {css_cls}">'
+        f'<span class="delta {css_cls}">'
         f"{sign}{delta_pct:.1f}% vs {html.escape(label)}</span>"
     )
 
@@ -1427,26 +1721,33 @@ def _render_accounts_section(
 ) -> str:
     if not account_summary:
         return ""
+    count = int(account_summary["account_count"])
+    acct_label = "1 account" if count == 1 else f"{count} accounts"
     return (
-        '<section class="card networth-bar" aria-label="Account Balances Snapshot">'
+        '<section class="card ledger-card" aria-label="Account Balances Snapshot">'
         '<div class="section-head"><h2>Net Worth &amp; Account Balances</h2>'
-        f'<span class="subtle">{account_summary["account_count"]} accounts</span></div>'
-        '<div class="kpi-grid cols-4">'
-        f'<div class="kpi"><span>Net Worth</span>'
-        f'<b>{_fmt_money(float(account_summary["net_worth"]))}</b></div>'
-        f'<div class="kpi"><span>Cash</span>'
-        f'<b>{_fmt_money(float(account_summary["cash"]))}</b></div>'
-        f'<div class="kpi"><span>Investments &amp; Assets</span>'
-        f'<b>{_fmt_money(float(account_summary["investments"]))}</b></div>'
-        f'<div class="kpi"><span>Credit &amp; Debt</span>'
-        f'<b class="debt">{_fmt_money(float(account_summary["credit_debt"]))}</b></div>'
+        f'<span class="subtle">{acct_label}</span></div>'
+        '<div class="ledger-strip cols-4">'
+        '<div class="ledger-item"><span class="ledger-label">Net Worth</span>'
+        f'<b class="ledger-val">{_fmt_money(float(account_summary["net_worth"]))}'
+        "</b></div>"
+        '<div class="ledger-item"><span class="ledger-label">Cash</span>'
+        f'<b class="ledger-val">{_fmt_money(float(account_summary["cash"]))}'
+        "</b></div>"
+        '<div class="ledger-item">'
+        '<span class="ledger-label">Investments &amp; Assets</span>'
+        f'<b class="ledger-val">{_fmt_money(float(account_summary["investments"]))}'
+        "</b></div>"
+        '<div class="ledger-item"><span class="ledger-label">Credit &amp; Debt</span>'
+        f'<b class="ledger-val debt">'
+        f'{_fmt_money(float(account_summary["credit_debt"]))}</b></div>'
         "</div></section>"
     )
 
 
 def _render_movers_list(items: list[dict[str, Any]], css_cls: str, title: str) -> str:
     if not items:
-        body = '<li class="subtle">No significant shift in last 30d.</li>'
+        body = '<li class="subtle">No significant shift in the last 30 days.</li>'
     else:
         rows = []
         for item in items:
@@ -1454,9 +1755,9 @@ def _render_movers_list(items: list[dict[str, Any]], css_cls: str, title: str) -
             pct_str = f" ({sign}{item['pct']:.1f}%)" if item["pct"] is not None else ""
             rows.append(
                 "<li>"
-                f"<span>{html.escape(str(item['category']))}</span>"
-                f'<b class="{css_cls}">{sign}{_fmt_money(float(item["delta"]))}'
-                f"{html.escape(pct_str)}</b>"
+                f'<span class="mover-cat">{html.escape(str(item["category"]))}</span>'
+                f'<b class="mover-val {css_cls}">{sign}'
+                f'{_fmt_money(float(item["delta"]))}{html.escape(pct_str)}</b>'
                 "</li>"
             )
         body = "".join(rows)
@@ -1466,10 +1767,10 @@ def _render_movers_list(items: list[dict[str, Any]], css_cls: str, title: str) -
 def _render_kpi_section(kpis: dict[str, Any]) -> str:
     if kpis.get("empty"):
         return ""
-    pace_vs_prior = _render_delta_pill(
+    pace_vs_prior = _render_delta_inline(
         float(kpis["mtd_pace"]), float(kpis["prior_month_spend"]), "prior mo"
     )
-    pace_vs_avg = _render_delta_pill(
+    pace_vs_avg = _render_delta_inline(
         float(kpis["mtd_pace"]), kpis.get("three_month_avg"), "3m avg"
     )
     rising_html = _render_movers_list(
@@ -1479,24 +1780,29 @@ def _render_kpi_section(kpis: dict[str, Any]) -> str:
         kpis.get("falling_categories", []), "down-txt", "Top Falling Categories (30d)"
     )
     return (
-        '<section class="card" aria-label="Executive Spending Summary">'
-        '<div class="kpi-grid cols-4">'
-        '<div class="kpi"><span>Month-to-Date Net Spend</span>'
-        f'<b>{_fmt_money(float(kpis["mtd_spend"]))}</b>'
-        f'<div class="subtle">Pace: {_fmt_money(float(kpis["mtd_pace"]))}/mo '
-        f'(day {kpis["mtd_day"]}/{kpis["days_in_month"]})</div>'
-        f'<div class="pills">{pace_vs_prior}{pace_vs_avg}</div></div>'
-        '<div class="kpi"><span>Trailing 30d / 90d Net</span>'
-        f'<b>{_fmt_money(float(kpis["trailing_30d_spend"]))}</b>'
-        f'<div class="subtle">90d: {_fmt_money(float(kpis["trailing_90d_spend"]))}'
-        "</div></div>"
-        '<div class="kpi"><span>Year-to-Date Net Spend</span>'
-        f'<b>{_fmt_money(float(kpis["ytd_spend"]))}</b>'
-        f'<div class="subtle">Prior mo: {_fmt_money(float(kpis["prior_month_spend"]))}'
-        "</div></div>"
-        '<div class="kpi"><span>Refunds &amp; Credits</span>'
-        f'<b class="down-txt">{_fmt_money(float(kpis["refunds_90d"]))}</b>'
-        f'<div class="subtle">90d offset · Total: '
+        '<section class="card ledger-card" aria-label="Executive Spending Summary">'
+        '<div class="ledger-strip cols-4">'
+        '<div class="ledger-item">'
+        '<span class="ledger-label">Month-to-Date Net Spend</span>'
+        f'<b class="ledger-val">{_fmt_money(float(kpis["mtd_spend"]))}</b>'
+        f'<div class="ledger-sub">Pace {_fmt_money(float(kpis["mtd_pace"]))}/mo · '
+        f'day {kpis["mtd_day"]} of {kpis["days_in_month"]}</div>'
+        f'<div class="delta-line">{pace_vs_prior}'
+        f'<span class="sep" aria-hidden="true">·</span>{pace_vs_avg}</div></div>'
+        '<div class="ledger-item">'
+        '<span class="ledger-label">Trailing 30d / 90d Net</span>'
+        f'<b class="ledger-val">{_fmt_money(float(kpis["trailing_30d_spend"]))}</b>'
+        f'<div class="ledger-sub">90d: '
+        f'{_fmt_money(float(kpis["trailing_90d_spend"]))}</div></div>'
+        '<div class="ledger-item">'
+        '<span class="ledger-label">Year-to-Date Net Spend</span>'
+        f'<b class="ledger-val">{_fmt_money(float(kpis["ytd_spend"]))}</b>'
+        f'<div class="ledger-sub">Prior mo: '
+        f'{_fmt_money(float(kpis["prior_month_spend"]))}</div></div>'
+        '<div class="ledger-item">'
+        '<span class="ledger-label">Refunds &amp; Credits</span>'
+        f'<b class="ledger-val down-txt">{_fmt_money(float(kpis["refunds_90d"]))}</b>'
+        f'<div class="ledger-sub">90d offset · Total '
         f'{_fmt_money(float(kpis["refunds_total"]))}</div></div>'
         "</div>"
         f'<div class="movers-grid">{rising_html}{falling_html}</div>'
@@ -1504,156 +1810,787 @@ def _render_kpi_section(kpis: dict[str, Any]) -> str:
     )
 
 
-def _render_explorer_section(explorer_data: dict[str, list[dict[str, Any]]]) -> str:
-    safe_json = json.dumps(explorer_data, separators=(",", ":")).replace("</", "<\\/")
-    return f"""<section class="card" id="explorer" aria-label="Drill-Down Explorer">
-<div class="section-head"><h2>Interactive Drill-Down Explorer</h2>
-<span id="exp-count" class="subtle"></span></div>
-<div class="tabs" role="tablist">
-<button type="button" class="tab active" data-tab="outliers">Outliers</button>
-<button type="button" class="tab" data-tab="top_merchants">Top Merchants</button>
-<button type="button" class="tab" data-tab="other_audit">
-Other &amp; Uncategorized</button>
-<button type="button" class="tab" data-tab="recurring">Recurring &amp; Drift</button>
-</div>
-<div class="filters">
-<input type="search" id="exp-search"
- placeholder="Search merchant, category, or date…">
-<select id="exp-cat"><option value="">All categories</option></select>
-</div>
-<div class="table-wrap">
-<table id="exp-table"><thead></thead><tbody></tbody></table>
-</div>
-</section>
-<script id="spend-explorer-data" type="application/json">{safe_json}</script>
-<script>
-(function() {{
+def _axis_layout_name(axis_ref: Optional[str], axis: str) -> str:
+    """Convert a Plotly trace axis reference ('x', 'x4', None) to a layout key."""
+    if not axis_ref or axis_ref == axis:
+        return f"{axis}axis"
+    if axis_ref.startswith(axis):
+        return f"{axis}axis{axis_ref[len(axis):]}"
+    return f"{axis}axis"
+
+
+def _row_axis_layout_name(row: int, axis: str) -> str:
+    return f"{axis}axis" if row == 1 else f"{axis}axis{row}"
+
+
+def _build_chart_sync_payload(
+    *,
+    fig: go.Figure,
+    row_map: dict[str, Optional[int]],
+    monthly_spend: pd.DataFrame,
+    spend_data: pd.DataFrame,
+    categories: list[str],
+    category_trace_indices: list[int],
+    heatmap_trace_idx: Optional[int],
+    date_bounds: Optional[tuple[str, str]],
+    mode_trace_indices: list[int],
+    mode_y: dict[str, list[Any]],
+) -> dict[str, Any]:
+    """Build client-side chart metadata so filters propagate to heatmap & explorer."""
+    daily_rows = [
+        r for r in (row_map["total"], row_map["category"], row_map["share"]) if r
+    ]
+    daily_xaxes = [_row_axis_layout_name(r, "x") for r in daily_rows]
+    mode_keys = [key for key, _ in _mode_specs(spend_data)]
+    heatmap_xaxis: Optional[str] = None
+    heatmap_yaxis: Optional[str] = None
+    if heatmap_trace_idx is not None and heatmap_trace_idx < len(fig.data):
+        hm_trace = fig.data[heatmap_trace_idx]
+        heatmap_xaxis = _axis_layout_name(getattr(hm_trace, "xaxis", None), "x")
+        heatmap_yaxis = _axis_layout_name(getattr(hm_trace, "yaxis", None), "y")
+    return {
+        "heatmap": (
+            _build_heatmap_payload(monthly_spend)
+            if heatmap_trace_idx is not None
+            else None
+        ),
+        "heatmap_trace_idx": heatmap_trace_idx,
+        "heatmap_xaxis": heatmap_xaxis,
+        "heatmap_yaxis": heatmap_yaxis,
+        "daily_xaxes": daily_xaxes,
+        "categories": categories,
+        "category_trace_indices": category_trace_indices,
+        "legend_trace_indices": list(range(len(fig.data))),
+        "mode_keys": mode_keys,
+        "mode_trace_indices": mode_trace_indices,
+        "mode_y": mode_y,
+        "other_categories": list(_OTHER_AUDIT_CATEGORIES),
+        "date_bounds": (
+            {"min": date_bounds[0], "max": date_bounds[1]}
+            if date_bounds is not None
+            else None
+        ),
+        "display_limits": {
+            "outliers": _MAX_EXPLORER_OUTLIERS,
+            "top_merchants": _MAX_EXPLORER_MERCHANTS,
+            "other_audit": _MAX_EXPLORER_OTHER,
+            "recurring": _MAX_EXPLORER_RECURRING,
+        },
+    }
+
+
+_EXPLORER_SYNC_SCRIPT = """<script>
+(function() {
   const csvLink = document.getElementById('outliers-csv-link');
   const href = csvLink ? csvLink.getAttribute('href') : '';
-  if (csvLink && window.location.search && !href.includes('?')) {{
+  if (csvLink && window.location.search && !href.includes('?')) {
     csvLink.href = href + window.location.search;
-  }}
+  }
   const raw = document.getElementById('spend-explorer-data');
   if (!raw) return;
-  const DATA = JSON.parse(raw.textContent || '{{}}');
-  const SCHEMAS = {{
-    outliers: [
-      ['date', 'Date', 'str'], ['category', 'Category', 'str'],
-      ['daily_spend', 'Daily Spend', 'money'], ['excess', 'Above Cap', 'money'],
-      ['merchants', 'Top Merchants', 'str'], ['txn_count', 'Txns', 'num']
-    ],
-    top_merchants: [
-      ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
-      ['txn_count', 'Txns', 'num'], ['total_spend', 'Total Net Spend', 'money'],
-      ['avg_ticket', 'Avg Ticket', 'money'], ['last_seen', 'Last Seen', 'str']
-    ],
-    other_audit: [
-      ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
-      ['txn_count', 'Txns', 'num'], ['total_spend', 'Total Net Spend', 'money'],
-      ['avg_ticket', 'Avg Ticket', 'money'], ['last_seen', 'Last Seen', 'str']
-    ],
-    recurring: [
-      ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
-      ['cadence', 'Cadence', 'str'], ['count', 'Count', 'num'],
-      ['avg_amount', 'Avg', 'money'], ['latest_amount', 'Latest', 'money'],
-      ['drift_pct', 'Drift %', 'pct'], ['status', 'Status', 'badge']
-    ]
-  }};
+  const DATA = JSON.parse(raw.textContent || '{}');
+  const syncEl = document.getElementById('spend-chart-sync');
+  const SYNC = syncEl ? JSON.parse(syncEl.textContent || '{}') : {};
+  const MODE_META = {
+    capped_net: {
+      label: 'Capped Net', rawKey: 'raw_net', rawLabel: 'Raw Net',
+      isGross: false, isCapped: true
+    },
+    raw_net: {
+      label: 'Raw Net', rawKey: 'raw_net', rawLabel: 'Raw Net',
+      isGross: false, isCapped: false
+    },
+    capped_gross: {
+      label: 'Capped Gross', rawKey: 'raw_gross', rawLabel: 'Raw Gross',
+      isGross: true, isCapped: true
+    },
+    raw_gross: {
+      label: 'Raw Gross', rawKey: 'raw_gross', rawLabel: 'Raw Gross',
+      isGross: true, isCapped: false
+    }
+  };
+  const MODE_KEYS = Array.isArray(SYNC.mode_keys)
+    ? SYNC.mode_keys : ['capped_net', 'raw_net'];
+  const MODE_TRACE_INDICES = Array.isArray(SYNC.mode_trace_indices)
+    ? SYNC.mode_trace_indices : [];
+  const MODE_Y = (SYNC.mode_y && typeof SYNC.mode_y === 'object') ? SYNC.mode_y : {};
+  const DAILY_XAXES = Array.isArray(SYNC.daily_xaxes) && SYNC.daily_xaxes.length
+    ? SYNC.daily_xaxes : ['xaxis'];
+  const CAT_TRACE_INDICES = Array.isArray(SYNC.category_trace_indices)
+    ? SYNC.category_trace_indices : [];
+  const ALL_CATEGORIES = Array.isArray(SYNC.categories) ? SYNC.categories : [];
+  const OTHER_CATS = new Set(
+    Array.isArray(SYNC.other_categories)
+      ? SYNC.other_categories
+      : ['Other', 'Services/Other', 'Uncategorized']
+  );
+  const MIN_DATE = (SYNC.date_bounds && SYNC.date_bounds.min) || null;
+  const MAX_DATE = (SYNC.date_bounds && SYNC.date_bounds.max) || null;
+  const DISPLAY_LIMITS = SYNC.display_limits || {
+    outliers: 150, top_merchants: 150, other_audit: 100, recurring: 80
+  };
+  let initialModeY = null;
+  if (Array.isArray(window.__SPEND_BOOT_DATA__) && MODE_TRACE_INDICES.length) {
+    initialModeY = MODE_TRACE_INDICES.map(i => {
+      const tr = window.__SPEND_BOOT_DATA__[i];
+      return tr && Array.isArray(tr.y) ? tr.y : [];
+    });
+    delete window.__SPEND_BOOT_DATA__;
+  }
   let activeTab = 'outliers', sortKey = 'daily_spend', sortAsc = false;
+  let filterStart = null, filterEnd = null;
+  let activeCategories = null;
+  let activeMode = 'capped_net';
+  let isSyncingChart = false;
+  let gd = null;
   const searchEl = document.getElementById('exp-search');
   const catEl = document.getElementById('exp-cat');
   const countEl = document.getElementById('exp-count');
+  const activeFiltersEl = document.getElementById('exp-active-filters');
+  const modeButtons = Array.from(
+    document.querySelectorAll('#spend-mode-toggle .seg-btn')
+  );
   const thead = document.querySelector('#exp-table thead');
   const tbody = document.querySelector('#exp-table tbody');
-  const moneyFmt = {{minimumFractionDigits: 2, maximumFractionDigits: 2}};
-  function fmtVal(val, kind) {{
+  const moneyFmt = {minimumFractionDigits: 2, maximumFractionDigits: 2};
+
+  function round2(n) {
+    return Math.round(n * 100) / 100;
+  }
+  function computeHeatmapZmax(matrix) {
+    const positives = [];
+    for (let r = 0; r < matrix.length; r++) {
+      const row = matrix[r] || [];
+      for (let c = 0; c < row.length; c++) {
+        const v = Number(row[c]);
+        if (Number.isFinite(v) && v > 0) positives.push(v);
+      }
+    }
+    if (!positives.length) return 1;
+    positives.sort((a, b) => a - b);
+    const pos = 0.97 * (positives.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(positives.length - 1, lo + 1);
+    const zmax = positives[lo] + (pos - lo) * (positives[hi] - positives[lo]);
+    return Math.max(1, round2(zmax));
+  }
+  function captureInitialModeY() {
+    if (initialModeY || !gd || !Array.isArray(gd.data) || !MODE_TRACE_INDICES.length) {
+      return;
+    }
+    initialModeY = MODE_TRACE_INDICES.map(i => {
+      const tr = gd.data[i];
+      return tr && Array.isArray(tr.y) ? tr.y.slice() : [];
+    });
+  }
+  function getModeY(modeKey) {
+    captureInitialModeY();
+    if (!initialModeY) return null;
+    if (modeKey === 'capped_net') return initialModeY;
+    const entry = MODE_Y[modeKey];
+    if (!Array.isArray(entry)) return null;
+    return entry.map((val, idx) => {
+      if (val === null) return initialModeY[idx];
+      if (typeof val === 'string' && Array.isArray(MODE_Y[val])) {
+        const ref = MODE_Y[val][idx];
+        return ref === null ? initialModeY[idx] : ref;
+      }
+      return val;
+    });
+  }
+  function syncModeButtons() {
+    for (const btn of modeButtons) {
+      const isActive = btn.dataset.mode === activeMode;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    }
+  }
+  function setMode(modeKey) {
+    if (!MODE_META[modeKey] || modeKey === activeMode) return;
+    activeMode = modeKey;
+    syncModeButtons();
+    const nextY = getModeY(modeKey);
+    if (gd && typeof Plotly !== 'undefined' && nextY && MODE_TRACE_INDICES.length) {
+      isSyncingChart = true;
+      Promise.resolve(Plotly.restyle(gd, {y: nextY}, MODE_TRACE_INDICES))
+        .catch(() => null)
+        .finally(() => {
+          isSyncingChart = false;
+          applyAllFilters();
+        });
+      return;
+    }
+    applyAllFilters();
+  }
+  function isGrossMode() {
+    const meta = MODE_META[activeMode];
+    return Boolean(meta && meta.isGross);
+  }
+  function getSchemas() {
+    const gross = isGrossMode();
+    const spendHdr = gross ? 'Total Gross Spend' : 'Total Net Spend';
+    const dailyHdr = gross ? 'Daily Gross' : 'Daily Spend';
+    return {
+      outliers: [
+        ['date', 'Date', 'str'], ['category', 'Category', 'str'],
+        ['daily_spend', dailyHdr, 'money'], ['excess', 'Above Cap', 'money'],
+        ['merchants', 'Top Merchants', 'str'], ['txn_count', 'Txns', 'num']
+      ],
+      top_merchants: [
+        ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
+        ['txn_count', 'Txns', 'num'], ['total_spend', spendHdr, 'money'],
+        ['avg_ticket', 'Avg Ticket', 'money'], ['last_seen', 'Last Seen', 'str']
+      ],
+      other_audit: [
+        ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
+        ['txn_count', 'Txns', 'num'], ['total_spend', spendHdr, 'money'],
+        ['avg_ticket', 'Avg Ticket', 'money'], ['last_seen', 'Last Seen', 'str']
+      ],
+      recurring: [
+        ['merchant', 'Merchant', 'str'], ['category', 'Category', 'str'],
+        ['cadence', 'Cadence', 'str'], ['count', 'Count', 'num'],
+        ['avg_amount', 'Avg', 'money'], ['latest_amount', 'Latest', 'money'],
+        ['drift_pct', 'Drift %', 'pct'], ['status', 'Status', 'badge']
+      ]
+    };
+  }
+  function fmtVal(val, kind) {
     if (val === null || val === undefined || val === '') return '—';
-    if (kind === 'money') {{
+    if (kind === 'money') {
       const n = Number(val);
       return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString(undefined, moneyFmt);
-    }}
-    if (kind === 'pct') {{
+    }
+    if (kind === 'pct') {
       return (Number(val) > 0 ? '+' : '') + Number(val).toFixed(1) + '%';
-    }}
+    }
     return String(val);
-  }}
-  function populateCategories() {{
-    const rows = DATA[activeTab] || [];
+  }
+  function toIsoDate(val) {
+    if (val === null || val === undefined) return null;
+    if (typeof val === 'number' && isFinite(val)) {
+      return new Date(val).toISOString().slice(0, 10);
+    }
+    const s = String(val).trim();
+    const m = s.match(/^(\\d{4}-\\d{2}-\\d{2})/);
+    if (m) return m[1];
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+  }
+  function dateInRange(dateStr) {
+    if (!dateStr) return true;
+    if (filterStart && dateStr < filterStart) return false;
+    if (filterEnd && dateStr > filterEnd) return false;
+    return true;
+  }
+  function categoryActive(cat) {
+    return activeCategories === null || activeCategories.has(cat);
+  }
+  function sameCategoryFilter(a, b) {
+    if (a === null && b === null) return true;
+    if (a === null || b === null || a.size !== b.size) return false;
+    for (const v of a) {
+      if (!b.has(v)) return false;
+    }
+    return true;
+  }
+  function buildMerchantRows(onlyOther) {
+    const md = DATA.merchant_daily;
+    const gross = isGrossMode();
+    if (!md || !Array.isArray(md.rows) || !md.rows.length) {
+      const fallbackKey = onlyOther ? 'other_audit' : 'top_merchants';
+      return (DATA[fallbackKey] || []).filter(r =>
+        categoryActive(r.category) && dateInRange(r.last_seen)
+      );
+    }
+    const dates = md.dates || [];
+    const merchants = md.merchants || [];
+    const cats = md.categories || [];
+    const agg = new Map();
+    for (let i = 0; i < md.rows.length; i++) {
+      const row = md.rows[i];
+      const dateStr = dates[row[0]];
+      if (!dateInRange(dateStr)) continue;
+      const cat = cats[row[2]];
+      if (onlyOther && !OTHER_CATS.has(cat)) continue;
+      if (!categoryActive(cat)) continue;
+      const mIdx = row[1];
+      const cIdx = row[2];
+      const key = mIdx + '\\0' + cIdx;
+      const spendVal = gross ? row[5] : row[4];
+      let entry = agg.get(key);
+      if (!entry) {
+        entry = {
+          merchant: merchants[mIdx],
+          category: cat,
+          txn_count: 0,
+          total_spend: 0,
+          last_seen: dateStr
+        };
+        agg.set(key, entry);
+      }
+      entry.txn_count += row[3];
+      entry.total_spend += spendVal;
+      if (dateStr > entry.last_seen) entry.last_seen = dateStr;
+    }
+    const out = [];
+    for (const entry of agg.values()) {
+      const total = round2(entry.total_spend);
+      out.push({
+        merchant: entry.merchant,
+        category: entry.category,
+        txn_count: entry.txn_count,
+        total_spend: total,
+        avg_ticket: round2(total / Math.max(entry.txn_count, 1)),
+        last_seen: entry.last_seen
+      });
+    }
+    return out;
+  }
+  function buildRecurringRows() {
+    const base = (DATA.recurring || []).filter(r => categoryActive(r.category));
+    if (!filterStart && !filterEnd) return base;
+    const md = DATA.merchant_daily;
+    if (!md || !Array.isArray(md.rows) || !md.rows.length) {
+      return base.filter(r => dateInRange(r.last_seen));
+    }
+    const dates = md.dates || [];
+    const merchants = md.merchants || [];
+    const cats = md.categories || [];
+    const byKey = new Map();
+    for (let i = 0; i < md.rows.length; i++) {
+      const row = md.rows[i];
+      const gross = row[5];
+      if (!(gross > 0)) continue;
+      const dateStr = dates[row[0]];
+      if (!dateInRange(dateStr)) continue;
+      const cat = cats[row[2]];
+      if (!categoryActive(cat)) continue;
+      const mName = String(merchants[row[1]] || '').trim();
+      const key = mName + '\\0' + cat;
+      let dateMap = byKey.get(key);
+      if (!dateMap) {
+        dateMap = new Map();
+        byKey.set(key, dateMap);
+      }
+      dateMap.set(dateStr, (dateMap.get(dateStr) || 0) + gross);
+    }
+    const filtered = [];
+    for (const rec of base) {
+      const key = String(rec.merchant || '').trim() + '\\0' + rec.category;
+      const dateMap = byKey.get(key);
+      if (!dateMap || !dateMap.size) continue;
+      const sortedDates = [...dateMap.keys()].sort();
+      let sum = 0;
+      for (const dt of sortedDates) sum += dateMap.get(dt);
+      const lastDt = sortedDates[sortedDates.length - 1];
+      filtered.push({
+        merchant: rec.merchant,
+        category: rec.category,
+        cadence: rec.cadence,
+        count: sortedDates.length,
+        avg_amount: round2(sum / sortedDates.length),
+        latest_amount: round2(dateMap.get(lastDt)),
+        drift_pct: rec.drift_pct,
+        status: rec.status,
+        last_seen: lastDt
+      });
+    }
+    return filtered;
+  }
+  function getTabRows(tab) {
+    if (tab === 'outliers') {
+      const gross = isGrossMode();
+      const out = [];
+      for (const r of (DATA.outliers || [])) {
+        if (!dateInRange(r.date) || !categoryActive(r.category)) continue;
+        out.push({
+          date: r.date,
+          category: r.category,
+          daily_spend: gross && r.daily_gross !== undefined
+            ? r.daily_gross : r.daily_spend,
+          excess: gross && r.excess_gross !== undefined
+            ? r.excess_gross : r.excess,
+          merchants: r.merchants,
+          txn_count: r.txn_count
+        });
+      }
+      return out;
+    }
+    if (tab === 'top_merchants') return buildMerchantRows(false);
+    if (tab === 'other_audit') return buildMerchantRows(true);
+    if (tab === 'recurring') return buildRecurringRows();
+    return [];
+  }
+  function populateCategories() {
+    const prev = catEl.value;
+    const rows = getTabRows(activeTab);
     const cats = [...new Set(rows.map(r => r.category).filter(Boolean))].sort();
     catEl.textContent = '';
     const allOpt = document.createElement('option');
     allOpt.value = ''; allOpt.textContent = 'All categories';
     catEl.appendChild(allOpt);
-    for (const c of cats) {{
+    for (const c of cats) {
       const opt = document.createElement('option');
       opt.value = c; opt.textContent = c;
       catEl.appendChild(opt);
-    }}
-  }}
-  function render() {{
-    const cols = SCHEMAS[activeTab] || [];
+    }
+    catEl.value = cats.includes(prev) ? prev : '';
+  }
+  function renderActiveFilterBar() {
+    if (!activeFiltersEl) return;
+    activeFiltersEl.textContent = '';
+    const tags = [];
+    if (filterStart || filterEnd) {
+      const s = filterStart || MIN_DATE || '…';
+      const e = filterEnd || MAX_DATE || '…';
+      tags.push('Date: ' + s + ' to ' + e);
+    }
+    if (activeMode !== 'capped_net' && MODE_META[activeMode]) {
+      tags.push('Basis: ' + MODE_META[activeMode].label);
+    }
+    if (activeCategories !== null) {
+      const totalCats = ALL_CATEGORIES.length || CAT_TRACE_INDICES.length;
+      if (activeCategories.size > 0 && activeCategories.size <= 2) {
+        tags.push('Categories: ' + [...activeCategories].sort().join(', '));
+      } else {
+        tags.push('Categories: ' + activeCategories.size + ' of ' + totalCats);
+      }
+    }
+    if (!tags.length) {
+      activeFiltersEl.hidden = true;
+      return;
+    }
+    activeFiltersEl.hidden = false;
+    const lbl = document.createElement('span');
+    lbl.className = 'subtle';
+    lbl.textContent = 'Active chart filters';
+    activeFiltersEl.appendChild(lbl);
+    for (const text of tags) {
+      const tag = document.createElement('span');
+      tag.className = 'filter-tag';
+      tag.textContent = text;
+      activeFiltersEl.appendChild(tag);
+    }
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'reset-btn';
+    resetBtn.textContent = 'Reset chart filters';
+    resetBtn.onclick = resetChartFilters;
+    activeFiltersEl.appendChild(resetBtn);
+  }
+  function render() {
+    const schemas = getSchemas();
+    const cols = schemas[activeTab] || [];
     const q = (searchEl.value || '').trim().toLowerCase();
     const cat = catEl.value;
-    let rows = (DATA[activeTab] || []).filter(r => {{
+    let rows = getTabRows(activeTab).filter(r => {
       if (cat && r.category !== cat) return false;
       if (!q) return true;
       return Object.values(r).some(v => String(v).toLowerCase().includes(q));
-    }});
-    rows = rows.slice().sort((a, b) => {{
+    });
+    rows = rows.slice().sort((a, b) => {
       const av = a[sortKey], bv = b[sortKey];
-      if (typeof av === 'number' && typeof bv === 'number') {{
+      if (typeof av === 'number' && typeof bv === 'number') {
         return sortAsc ? av - bv : bv - av;
-      }}
+      }
       const sa = String(av), sb = String(bv);
       return sortAsc ? sa.localeCompare(sb) : sb.localeCompare(sa);
-    }});
-    countEl.textContent = rows.length + ' row' + (rows.length === 1 ? '' : 's');
+    });
+    const totalCount = rows.length;
+    const limit = DISPLAY_LIMITS[activeTab] || 150;
+    const visibleRows = rows.slice(0, limit);
+    if (totalCount > visibleRows.length) {
+      countEl.textContent = 'Showing ' + visibleRows.length
+        + ' of ' + totalCount + ' rows';
+    } else {
+      countEl.textContent = totalCount + ' row' + (totalCount === 1 ? '' : 's');
+    }
     thead.textContent = '';
     const trHead = document.createElement('tr');
-    for (const [key, label] of cols) {{
+    for (const [key, label, kind] of cols) {
       const th = document.createElement('th');
+      if (kind === 'money' || kind === 'num' || kind === 'pct') th.className = 'num';
       th.textContent = label + (sortKey === key ? (sortAsc ? ' ▲' : ' ▼') : '');
-      th.onclick = () => {{
+      th.onclick = () => {
         sortAsc = (sortKey === key) ? !sortAsc : false;
         sortKey = key;
         render();
-      }};
+      };
       trHead.appendChild(th);
-    }}
+    }
     thead.appendChild(trHead);
     tbody.textContent = '';
-    if (!rows.length) {{
+    if (!visibleRows.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = cols.length; td.className = 'subtle empty-cell';
       td.textContent = 'No matching records.';
       tr.appendChild(td); tbody.appendChild(tr); return;
-    }}
-    for (const row of rows) {{
+    }
+    for (const row of visibleRows) {
       const tr = document.createElement('tr');
-      for (const [key, , kind] of cols) {{
+      for (const [key, , kind] of cols) {
         const td = document.createElement('td');
         if (kind === 'money' || kind === 'num' || kind === 'pct') td.className = 'num';
-        if (kind === 'badge') {{
+        if (kind === 'badge') {
           const span = document.createElement('span');
           const txt = String(row[key] || '');
           const cls = txt === 'Price Increase'
             ? 'up' : (txt === 'New' ? 'warn' : 'neutral');
-          span.className = 'pill ' + cls;
+          span.className = 'tag ' + cls;
           span.textContent = txt;
           td.appendChild(span);
-        }} else {{
+        } else {
           td.textContent = fmtVal(row[key], kind);
-        }}
+        }
         tr.appendChild(td);
-      }}
+      }
       tbody.appendChild(tr);
-    }}
-  }}
-  for (const btn of document.querySelectorAll('.tab')) {{
-    btn.onclick = () => {{
-      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    }
+  }
+  function updateHeatmap() {
+    const hm = SYNC.heatmap;
+    const hmIdx = SYNC.heatmap_trace_idx;
+    if (!hm || typeof hmIdx !== 'number' || !gd || typeof Plotly === 'undefined') {
+      return;
+    }
+    const startMonth = filterStart ? filterStart.slice(0, 7) : null;
+    const endMonth = filterEnd ? filterEnd.slice(0, 7) : null;
+    const monthIndices = [];
+    const months = [];
+    for (let i = 0; i < hm.months.length; i++) {
+      const m = hm.months[i];
+      if (startMonth && m < startMonth) continue;
+      if (endMonth && m > endMonth) continue;
+      monthIndices.push(i);
+      months.push(m);
+    }
+    const meta = MODE_META[activeMode] || MODE_META.capped_net;
+    const modeMatrix = (hm.modes && hm.modes[activeMode])
+      || (hm.modes && hm.modes.capped_net) || [];
+    const rawMatrix = (hm.modes && hm.modes[meta.rawKey]) || modeMatrix;
+    const catEntries = [];
+    for (let c = 0; c < hm.categories.length; c++) {
+      const cat = hm.categories[c];
+      if (!categoryActive(cat)) continue;
+      let total = 0;
+      const zRow = [];
+      const rawRow = [];
+      for (let j = 0; j < monthIndices.length; j++) {
+        const mIdx = monthIndices[j];
+        const zv = modeMatrix[c] ? modeMatrix[c][mIdx] : 0;
+        const rv = rawMatrix[c] ? rawMatrix[c][mIdx] : 0;
+        total += rv;
+        zRow.push(zv);
+        rawRow.push(rv);
+      }
+      catEntries.push({cat, total, zRow, rawRow});
+    }
+    catEntries.sort((a, b) => (b.total - a.total) || a.cat.localeCompare(b.cat));
+    const y = catEntries.map(e => e.cat);
+    const z = catEntries.map(e => e.zRow);
+    const zmax = computeHeatmapZmax(z);
+    const customdata = catEntries.map(e => e.rawRow);
+    const hoverTpl = meta.isCapped
+      ? '%{x} · %{y}<br>' + meta.label + ' monthly spend: $%{z:,.2f}<br>'
+        + meta.rawLabel + ' monthly spend: $%{customdata:,.2f}<extra></extra>'
+      : '%{x} · %{y}<br>' + meta.label + ' monthly spend: $%{z:,.2f}<extra></extra>';
+    const relayoutPatch = {};
+    if (SYNC.heatmap_xaxis) {
+      const compactMonths = months.length > 0 && months.length <= 18;
+      relayoutPatch[SYNC.heatmap_xaxis + '.autorange'] = true;
+      relayoutPatch[SYNC.heatmap_xaxis + '.tickmode'] = compactMonths
+        ? 'linear' : 'auto';
+      relayoutPatch[SYNC.heatmap_xaxis + '.dtick'] = compactMonths ? 'M1' : null;
+      relayoutPatch[SYNC.heatmap_xaxis + '.tickformat'] = compactMonths
+        ? '%b %Y' : null;
+    }
+    if (SYNC.heatmap_yaxis) {
+      relayoutPatch[SYNC.heatmap_yaxis + '.autorange'] = 'reversed';
+    }
+    isSyncingChart = true;
+    Promise.resolve(
+      Plotly.restyle(
+        gd,
+        {
+          visible: true,
+          x: [months],
+          y: [y],
+          z: [z],
+          zmin: [0],
+          zmax: [zmax],
+          customdata: [customdata],
+          hovertemplate: [hoverTpl]
+        },
+        [hmIdx]
+      )
+    )
+      .then(() => Object.keys(relayoutPatch).length
+        ? Plotly.relayout(gd, relayoutPatch) : null)
+      .catch(() => null)
+      .finally(() => { isSyncingChart = false; });
+  }
+  function applyAllFilters() {
+    updateHeatmap();
+    renderActiveFilterBar();
+    populateCategories();
+    render();
+  }
+  function readVisibleCategories() {
+    if (!gd || !Array.isArray(gd.data) || !CAT_TRACE_INDICES.length) {
+      return null;
+    }
+    const visible = new Set();
+    for (const idx of CAT_TRACE_INDICES) {
+      const tr = gd.data[idx];
+      if (!tr) continue;
+      if (tr.visible !== 'legendonly' && tr.visible !== false) {
+        visible.add(tr.name);
+      }
+    }
+    return visible.size === CAT_TRACE_INDICES.length ? null : visible;
+  }
+  function handleRelayout(ev) {
+    if (isSyncingChart || !ev || typeof ev !== 'object') return;
+    let touched = false;
+    let reset = false;
+    let nextStart = filterStart;
+    let nextEnd = filterEnd;
+    for (const ax of DAILY_XAXES) {
+      if (ev[ax + '.autorange'] === true) {
+        touched = true;
+        reset = true;
+        break;
+      }
+      if (Array.isArray(ev[ax + '.range']) && ev[ax + '.range'].length >= 2) {
+        touched = true;
+        nextStart = toIsoDate(ev[ax + '.range'][0]);
+        nextEnd = toIsoDate(ev[ax + '.range'][1]);
+        break;
+      }
+      const r0Key = ax + '.range[0]';
+      const r1Key = ax + '.range[1]';
+      if (r0Key in ev || r1Key in ev) {
+        touched = true;
+        const layoutRange = (gd && gd.layout && gd.layout[ax]
+          && gd.layout[ax].range)
+          || (gd && gd._fullLayout && gd._fullLayout[ax]
+            && gd._fullLayout[ax].range)
+          || [];
+        nextStart = toIsoDate(r0Key in ev ? ev[r0Key] : layoutRange[0]);
+        nextEnd = toIsoDate(r1Key in ev ? ev[r1Key] : layoutRange[1]);
+        break;
+      }
+    }
+    if (!touched) return;
+    if (reset) {
+      filterStart = null;
+      filterEnd = null;
+    } else {
+      if (nextStart && nextEnd && nextStart > nextEnd) {
+        const tmp = nextStart; nextStart = nextEnd; nextEnd = tmp;
+      }
+      if (MIN_DATE && MAX_DATE && nextStart && nextEnd
+          && nextStart <= MIN_DATE && nextEnd >= MAX_DATE) {
+        filterStart = null;
+        filterEnd = null;
+      } else {
+        filterStart = nextStart;
+        filterEnd = nextEnd;
+      }
+    }
+    applyAllFilters();
+  }
+  function handleRestyle() {
+    if (isSyncingChart || !gd) return;
+    const nextCats = readVisibleCategories();
+    const hmIdx = SYNC.heatmap_trace_idx;
+    const hmTrace = typeof hmIdx === 'number' && gd.data ? gd.data[hmIdx] : null;
+    const hmHidden = Boolean(
+      hmTrace && hmTrace.visible !== undefined && hmTrace.visible !== true
+    );
+    if (!sameCategoryFilter(activeCategories, nextCats) || hmHidden) {
+      activeCategories = nextCats;
+      applyAllFilters();
+    }
+  }
+  function handleButtonClicked(ev) {
+    if (!ev) return;
+    let nextMode = null;
+    if (typeof ev.active === 'number' && MODE_KEYS[ev.active]) {
+      nextMode = MODE_KEYS[ev.active];
+    } else if (ev.button && ev.button.label) {
+      const lbl = String(ev.button.label).toLowerCase().replace(/\\s+/g, '_');
+      if (MODE_META[lbl]) nextMode = lbl;
+    }
+    if (nextMode && nextMode !== activeMode) {
+      activeMode = nextMode;
+      syncModeButtons();
+      applyAllFilters();
+    }
+  }
+  function resetChartFilters() {
+    filterStart = null;
+    filterEnd = null;
+    activeCategories = null;
+    activeMode = 'capped_net';
+    syncModeButtons();
+    if (!gd || typeof Plotly === 'undefined') {
+      applyAllFilters();
+      return;
+    }
+    isSyncingChart = true;
+    const tasks = [];
+    const relayoutUpdate = {};
+    relayoutUpdate[DAILY_XAXES[0] + '.autorange'] = true;
+    const baseY = getModeY('capped_net');
+    if (baseY && MODE_TRACE_INDICES.length) {
+      tasks.push(() => Plotly.restyle(gd, {y: baseY}, MODE_TRACE_INDICES));
+    }
+    const visIndices = Array.isArray(SYNC.legend_trace_indices)
+      ? SYNC.legend_trace_indices : [];
+    if (visIndices.length) {
+      tasks.push(() => Plotly.restyle(gd, {visible: true}, visIndices));
+    }
+    tasks.push(() => Plotly.relayout(gd, relayoutUpdate));
+    let chain = Promise.resolve();
+    for (const fn of tasks) {
+      chain = chain.then(() => fn());
+    }
+    chain
+      .catch(() => null)
+      .finally(() => {
+        isSyncingChart = false;
+        applyAllFilters();
+      });
+  }
+  function bindChart(attempt) {
+    if (gd) return;
+    const el = document.getElementById('spend-chart')
+      || document.querySelector('.chart-card .plotly-graph-div');
+    if (el && typeof el.on === 'function') {
+      gd = el;
+      captureInitialModeY();
+      gd.on('plotly_relayout', handleRelayout);
+      gd.on('plotly_restyle', handleRestyle);
+      gd.on('plotly_buttonclicked', handleButtonClicked);
+      return;
+    }
+    if (attempt < 20) {
+      setTimeout(() => bindChart(attempt + 1), 150);
+    }
+  }
+  for (const btn of modeButtons) {
+    btn.onclick = () => setMode(btn.dataset.mode);
+  }
+  for (const btn of document.querySelectorAll('.tab')) {
+    btn.onclick = () => {
+      document.querySelectorAll('.tab').forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
       btn.classList.add('active');
+      btn.setAttribute('aria-selected', 'true');
       activeTab = btn.dataset.tab;
       sortKey = activeTab === 'outliers'
         ? 'daily_spend'
@@ -1661,14 +2598,165 @@ Other &amp; Uncategorized</button>
       sortAsc = false;
       populateCategories();
       render();
-    }};
-  }}
+    };
+  }
   searchEl.oninput = render;
   catEl.onchange = render;
+  syncModeButtons();
+  renderActiveFilterBar();
   populateCategories();
   render();
-}})();
+  bindChart(0);
+  window.addEventListener('load', () => bindChart(20));
+})();
 </script>"""
+
+
+def _safe_json_embed(payload: Any) -> str:
+    return json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _plotly_cdn_script_tag() -> str:
+    """Return Plotly's versioned CDN <script> tag with SRI integrity."""
+    snippet = go.Figure().to_html(
+        include_plotlyjs="cdn",
+        full_html=False,
+        div_id="_plotly_cdn_probe",
+        validate=False,
+    )
+    match = re.search(
+        r'<script[^>]+src="https://cdn\.plot\.ly/plotly-[^"]+"[^>]*></script>',
+        snippet,
+    )
+    if match:
+        return match.group(0)
+    return (
+        '<script charset="utf-8" '
+        'src="https://cdn.plot.ly/plotly-latest.min.js"></script>'
+    )
+
+
+def _serialize_chart_html(
+    fig: go.Figure,
+    *,
+    shared_dates: list[str],
+    shared_x_traces: list[int],
+) -> str:
+    """Serialize Plotly figure with deduplicated daily x arrays and XSS-safe JSON."""
+    fig_dict = fig.to_plotly_json()
+    layout = fig_dict.get("layout", {})
+    if isinstance(layout, dict):
+        layout.pop("template", None)
+    traces = fig_dict.get("data", [])
+    if shared_dates and shared_x_traces:
+        for idx in shared_x_traces:
+            if 0 <= idx < len(traces) and isinstance(traces[idx], dict):
+                traces[idx].pop("x", None)
+    spec = {
+        "dates": shared_dates if shared_x_traces else [],
+        "shared_x": shared_x_traces,
+        "data": traces,
+        "layout": layout,
+        "config": {"responsive": True, "displaylogo": False},
+    }
+    safe_spec = json.dumps(spec, separators=(",", ":"), cls=PlotlyJSONEncoder).replace(
+        "</", "<\\/"
+    )
+    cdn_tag = _plotly_cdn_script_tag()
+    return (
+        '<div class="plotly-wrap">'
+        f"{cdn_tag}"
+        '<div id="spend-chart" class="plotly-graph-div" style="width:100%;"></div>'
+        f'<script id="spend-chart-spec" type="application/json">{safe_spec}</script>'
+        "<script>(function(){"
+        "var el=document.getElementById('spend-chart-spec');"
+        "if(!el||typeof Plotly==='undefined')return;"
+        "var spec=JSON.parse(el.textContent||'{}');"
+        "var dates=spec.dates||[];var sx=spec.shared_x||[];"
+        "for(var i=0;i<sx.length;i++){"
+        "var tr=spec.data[sx[i]];if(tr)tr.x=dates;}"
+        "window.__SPEND_BOOT_DATA__=spec.data;"
+        "Plotly.newPlot('spend-chart',spec.data,spec.layout,spec.config);"
+        "})();</script>"
+        "</div>"
+    )
+
+
+def _render_mode_toolbar(mode_keys: list[str]) -> str:
+    buttons = []
+    for idx, mode_key in enumerate(mode_keys):
+        label = _MODE_LABELS.get(mode_key, mode_key)
+        active_cls = " active" if idx == 0 else ""
+        pressed = "true" if idx == 0 else "false"
+        buttons.append(
+            f'<button type="button" class="seg-btn{active_cls}" '
+            f'data-mode="{html.escape(mode_key)}" aria-pressed="{pressed}">'
+            f"{html.escape(label)}</button>"
+        )
+    return (
+        '<div class="chart-toolbar">'
+        '<div class="chart-toolbar-group">'
+        '<span class="toolbar-label">Spend basis</span>'
+        '<div class="segmented" id="spend-mode-toggle" role="group" '
+        f'aria-label="Spend calculation mode">{"".join(buttons)}</div>'
+        "</div>"
+        '<span class="toolbar-hint">Click legend to filter · drag chart to zoom</span>'
+        "</div>"
+    )
+
+
+def _render_site_topbar() -> str:
+    return (
+        '<header class="topbar" id="site-nav"><div class="topbar-inner">'
+        '<a class="brand" href="/">My Transactions</a>'
+        '<nav class="nav" aria-label="Primary">'
+        '<a class="nav-link" href="/">Dashboard</a>'
+        '<a class="nav-link active" href="/reports/spend_profile.html" '
+        'aria-current="page">Spend Report</a>'
+        '<a class="nav-link" href="/plaid/connections">Plaid Connections</a>'
+        '<a class="nav-link" href="/plaid/connect">Connect Bank</a>'
+        "</nav></div></header>"
+        "<script>if(location.protocol==='file:'){"
+        "var n=document.getElementById('site-nav');if(n)n.hidden=true;}</script>"
+    )
+
+
+def _render_explorer_section(
+    explorer_data: dict[str, Any],
+    chart_sync: Optional[dict[str, Any]] = None,
+) -> str:
+    safe_json = _safe_json_embed(explorer_data)
+    safe_sync = _safe_json_embed(chart_sync or {})
+    return (
+        '<section class="card" id="explorer" aria-label="Spend Explorer">\n'
+        '<div class="section-head"><h2>Spend Explorer</h2>\n'
+        '<span id="exp-count" class="subtle num-inline"></span></div>\n'
+        '<div id="exp-active-filters" class="active-filters" hidden></div>\n'
+        '<div class="tabs" role="tablist">\n'
+        '<button type="button" class="tab active" role="tab" aria-selected="true" '
+        'data-tab="outliers">Outliers</button>\n'
+        '<button type="button" class="tab" role="tab" aria-selected="false" '
+        'data-tab="top_merchants">Top Merchants</button>\n'
+        '<button type="button" class="tab" role="tab" aria-selected="false" '
+        'data-tab="other_audit">Other &amp; Uncategorized</button>\n'
+        '<button type="button" class="tab" role="tab" aria-selected="false" '
+        'data-tab="recurring">Recurring &amp; Drift</button>\n'
+        "</div>\n"
+        '<div class="filters">\n'
+        '<input type="search" id="exp-search"\n'
+        ' placeholder="Search merchant, category, or date…">\n'
+        '<select id="exp-cat"><option value="">All categories</option></select>\n'
+        "</div>\n"
+        '<div class="table-wrap">\n'
+        '<table id="exp-table"><thead></thead><tbody></tbody></table>\n'
+        "</div>\n"
+        "</section>\n"
+        f'<script id="spend-explorer-data" type="application/json">{safe_json}'
+        "</script>\n"
+        f'<script id="spend-chart-sync" type="application/json">{safe_sync}'
+        "</script>\n"
+        f"{_EXPLORER_SYNC_SCRIPT}"
+    )
 
 
 def _render_report_html(
@@ -1676,113 +2764,242 @@ def _render_report_html(
     *,
     kpis: dict[str, Any],
     account_summary: Optional[dict[str, float | int]],
-    explorer_data: dict[str, list[dict[str, Any]]],
+    explorer_data: dict[str, Any],
+    chart_sync: Optional[dict[str, Any]] = None,
     window: int,
     cap: Optional[float],
     outlier_csv_url: Optional[str],
 ) -> str:
-    freshness = (
-        f"Latest transaction: {html.escape(str(kpis['latest_date']))}"
-        if not kpis.get("empty")
-        else "No transactions in range"
-    )
-    cap_badge = (
-        f'<span class="pill neutral">Visual cap: ${cap:,.2f}/day</span>'
-        if cap is not None
-        else ""
-    )
+    meta_parts = [
+        (
+            f"Latest transaction {_format_human_date(str(kpis['latest_date']))}"
+            if not kpis.get("empty")
+            else "No transactions in range"
+        ),
+        f"{window}-day rolling average",
+    ]
+    if cap is not None:
+        meta_parts.append(f"Visual cap ${cap:,.2f}/day")
+    meta_caption = " · ".join(html.escape(part) for part in meta_parts)
     csv_href = html.escape(outlier_csv_url or "outliers.csv")
+    mode_keys = (
+        list(chart_sync["mode_keys"])
+        if chart_sync and chart_sync.get("mode_keys")
+        else ["capped_net", "raw_net"]
+    )
+    topbar_html = _render_site_topbar()
     accounts_html = _render_accounts_section(account_summary)
     kpi_html = _render_kpi_section(kpis)
-    explorer_html = _render_explorer_section(explorer_data)
+    toolbar_html = _render_mode_toolbar(mode_keys)
+    explorer_html = _render_explorer_section(explorer_data, chart_sync=chart_sync)
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Historical Spend Profile</title>
+<title>Historical Spend Profile · My Transactions</title>
+<link rel="icon" href="{_FAVICON_URI}">
 <style>
-:root{{--bg:#f6f8fb;--card:#fff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;
---accent:#1d4ed8;--up:#b91c1c;--up-bg:#fee2e2;--down:#047857;--down-bg:#d1fae5;
---warn:#a16207;--warn-bg:#fef3c7}}
-*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);
-font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-line-height:1.45}}
-main{{max-width:1280px;margin:0 auto;padding:24px 18px 56px}}
-.topbar{{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;
-flex-wrap:wrap;margin-bottom:18px}}
-h1{{margin:0 0 6px;font-size:28px;letter-spacing:-.03em}}
-h2{{margin:0;font-size:17px;letter-spacing:-.02em}}
-h3{{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.06em;
-color:var(--muted)}}
-.meta{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;
-color:var(--muted)}}
+:root{{
+color-scheme:light;
+--bg:#f6f4ef;
+--surface:#fffefb;
+--surface-subtle:#f1eee7;
+--ink:#1c1917;
+--ink-soft:#44403c;
+--muted:#6e685f;
+--line:#e4dfd5;
+--line-strong:#cec7ba;
+--accent:#1d5b49;
+--accent-hover:#154638;
+--accent-soft:#e9f2ee;
+--danger:#a63a2b;
+--danger-soft:#faece9;
+--warn:#8a5a18;
+--warn-soft:#fbf4e4;
+--good:#1d5b49;
+--good-soft:#e9f2ee;
+--radius-sm:6px;
+--radius:10px;
+--font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text",
+"Segoe UI",system-ui,sans-serif;
+--font-serif:"Iowan Old Style","Palatino Linotype",Georgia,ui-serif,serif;
+}}
+[hidden]{{display:none !important}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font-sans);
+font-size:14px;line-height:1.55;overflow-x:clip}}
+a{{color:var(--accent)}}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{{
+outline:2px solid var(--accent);outline-offset:2px}}
+.topbar{{position:sticky;top:0;z-index:30;background:rgba(255,254,251,.92);
+backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}}
+.topbar-inner{{max-width:1120px;margin:0 auto;padding:12px 20px;display:flex;
+align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}}
+.brand{{font-family:var(--font-serif);font-size:17px;font-weight:600;
+color:var(--ink);text-decoration:none;letter-spacing:-.01em;white-space:nowrap}}
+.nav{{display:flex;align-items:center;gap:4px;flex-wrap:wrap}}
+.nav-link{{padding:6px 10px;border-radius:var(--radius-sm);font-size:13px;
+font-weight:500;color:var(--ink-soft);text-decoration:none;white-space:nowrap}}
+.nav-link:hover{{background:var(--surface-subtle);color:var(--ink)}}
+.nav-link.active{{background:var(--accent-soft);color:var(--accent);font-weight:600}}
+main{{max-width:1120px;margin:0 auto;padding:28px 20px 64px;min-width:0}}
+.page-head{{display:flex;justify-content:space-between;align-items:flex-end;
+gap:16px;flex-wrap:wrap;margin-bottom:20px}}
+h1{{margin:0 0 4px;font-family:var(--font-serif);font-size:28px;font-weight:600;
+letter-spacing:-.02em;line-height:1.2;color:var(--ink)}}
+h2{{margin:0;font-size:16px;font-weight:600;letter-spacing:-.01em;color:var(--ink)}}
+h3{{margin:0 0 10px;font-size:11px;font-weight:600;text-transform:uppercase;
+letter-spacing:.07em;color:var(--muted)}}
+.meta-caption{{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}}
 .actions{{display:flex;gap:8px;flex-wrap:wrap}}
-.btn{{display:inline-flex;align-items:center;padding:9px 13px;border-radius:10px;
-font-size:13px;font-weight:600;text-decoration:none;border:1px solid var(--line);
-background:var(--card);color:var(--ink)}}
-.btn.primary{{background:var(--accent);border-color:var(--accent);color:#fff}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:16px;
-padding:18px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,23,42,.04)}}
-.section-head{{display:flex;justify-content:space-between;align-items:center;
-gap:12px;margin-bottom:12px}}
-.kpi-grid{{display:grid;gap:12px}}.cols-4{{grid-template-columns:repeat(4,1fr)}}
-.kpi{{background:#f8fafc;border:1px solid var(--line);border-radius:12px;padding:14px}}
-.kpi span{{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}}
-.kpi b{{display:block;font-size:22px;letter-spacing:-.03em;
-font-variant-numeric:tabular-nums}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+padding:8px 13px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;
+text-decoration:none;border:1px solid var(--line-strong);background:var(--surface);
+color:var(--ink);cursor:pointer;white-space:nowrap;
+transition:background .12s ease,border-color .12s ease}}
+.btn:hover{{background:var(--surface-subtle);border-color:var(--muted)}}
+.card{{background:var(--surface);border:1px solid var(--line);
+border-radius:var(--radius);padding:20px;margin-bottom:16px;
+box-shadow:0 1px 2px rgba(28,25,23,.04);min-width:0}}
+.section-head{{display:flex;justify-content:space-between;align-items:baseline;
+gap:12px;margin-bottom:14px}}
 .subtle{{font-size:12px;color:var(--muted)}}
-.pills{{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}}
-.pill{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;
-font-weight:600}}
-.pill.up{{background:var(--up-bg);color:var(--up)}}
-.pill.down{{background:var(--down-bg);color:var(--down)}}
-.pill.warn{{background:var(--warn-bg);color:var(--warn)}}
-.pill.neutral{{background:#e2e8f0;color:#334155}}
-.up-txt{{color:var(--up)}}.down-txt{{color:var(--down)}}.debt{{color:var(--up)}}
-.movers-grid{{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px;
-padding-top:14px;border-top:1px solid var(--line)}}
-.mover-box ul{{list-style:none;margin:0;padding:0;display:grid;gap:6px}}
-.mover-box li{{display:flex;justify-content:space-between;gap:12px;font-size:13px}}
-.chart-card{{padding:10px 10px 4px;overflow-x:auto}}
-.tabs{{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}}
-.tab{{border:1px solid var(--line);background:#f8fafc;color:var(--ink);
-border-radius:10px;padding:8px 12px;font:inherit;font-size:13px;font-weight:600;
-cursor:pointer}}.tab.active{{background:var(--accent);border-color:var(--accent);
-color:#fff}}
+.num-inline{{font-variant-numeric:tabular-nums}}
+.ledger-strip{{display:grid;min-width:0}}
+.cols-4{{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.ledger-item{{padding:2px 16px;border-left:1px solid var(--line);min-width:0}}
+.ledger-item:first-child{{border-left:none;padding-left:0}}
+.ledger-item:last-child{{padding-right:0}}
+.ledger-label{{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}}
+.ledger-val{{display:block;font-size:22px;font-weight:600;letter-spacing:-.02em;
+font-variant-numeric:tabular-nums;color:var(--ink);line-height:1.25}}
+.ledger-sub{{font-size:12px;color:var(--muted);margin-top:4px;
+font-variant-numeric:tabular-nums}}
+.delta-line{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+margin-top:5px;font-size:12px;font-variant-numeric:tabular-nums}}
+.delta{{font-weight:500}}
+.delta.up{{color:var(--danger)}}
+.delta.down{{color:var(--good)}}
+.delta.neutral{{color:var(--muted)}}
+.sep{{color:var(--line-strong)}}
+.up-txt,.debt{{color:var(--danger)}}
+.down-txt{{color:var(--good)}}
+.movers-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;
+margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}}
+.mover-box{{min-width:0}}
+.mover-box ul{{list-style:none;margin:0;padding:0}}
+.mover-box li{{display:flex;justify-content:space-between;align-items:baseline;
+gap:12px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}}
+.mover-box li:last-child{{border-bottom:none;padding-bottom:0}}
+.mover-cat{{color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap}}
+.mover-val{{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}}
+.chart-card{{padding:0;overflow:hidden}}
+.chart-toolbar{{display:flex;justify-content:space-between;align-items:center;
+gap:12px;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line);
+background:var(--surface)}}
+.chart-toolbar-group{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+min-width:0}}
+.toolbar-label{{font-size:12px;font-weight:500;color:var(--muted);
+white-space:nowrap}}
+.toolbar-hint{{font-size:12px;color:var(--muted)}}
+.segmented{{display:inline-flex;align-items:center;gap:2px;padding:3px;
+border-radius:var(--radius-sm);background:var(--surface-subtle);
+border:1px solid var(--line)}}
+.seg-btn{{border:1px solid transparent;background:transparent;color:var(--ink-soft);
+border-radius:4px;padding:5px 10px;font:inherit;font-size:12px;font-weight:500;
+cursor:pointer;white-space:nowrap;transition:background .12s ease,color .12s ease}}
+.seg-btn:hover{{color:var(--ink)}}
+.seg-btn.active{{background:var(--surface);color:var(--ink);font-weight:600;
+border-color:var(--line-strong);box-shadow:0 1px 2px rgba(28,25,23,.06)}}
+.plotly-wrap{{padding:6px 8px 4px;overflow-x:auto;max-width:100%}}
+.tabs{{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:14px;
+border-bottom:1px solid var(--line)}}
+.tab{{border:none;border-bottom:2px solid transparent;background:transparent;
+color:var(--muted);padding:8px 12px 9px;margin-bottom:-1px;font:inherit;
+font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;
+transition:color .12s ease,border-color .12s ease}}
+.tab:hover{{color:var(--ink)}}
+.tab.active{{color:var(--ink);font-weight:600;border-bottom-color:var(--accent)}}
 .filters{{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}}
-.filters input,.filters select{{border:1px solid #cbd5e1;border-radius:10px;
-padding:8px 11px;font:inherit;font-size:13px;background:#fff;color:var(--ink)}}
+.filters input,.filters select{{border:1px solid var(--line-strong);
+border-radius:var(--radius-sm);padding:8px 11px;font:inherit;font-size:13px;
+background:var(--surface);color:var(--ink);min-width:0}}
 .filters input{{flex:1;min-width:200px}}
-.table-wrap{{overflow-x:auto}}
+.active-filters{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+margin-bottom:12px;padding:8px 12px;border-radius:var(--radius-sm);
+background:var(--surface-subtle);border:1px solid var(--line);font-size:12px}}
+.filter-tag{{display:inline-flex;align-items:center;padding:2px 8px;
+border-radius:4px;background:var(--surface);border:1px solid var(--line);
+color:var(--ink-soft);font-size:12px;font-variant-numeric:tabular-nums}}
+.reset-btn{{margin-left:auto;border:1px solid var(--line-strong);
+background:var(--surface);color:var(--ink);border-radius:var(--radius-sm);
+padding:4px 10px;font:inherit;font-size:12px;font-weight:500;cursor:pointer}}
+.reset-btn:hover{{border-color:var(--accent);color:var(--accent)}}
+.table-wrap{{overflow-x:auto;max-width:100%}}
 table{{width:100%;border-collapse:collapse;font-size:13px}}
 th,td{{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left}}
-th{{font-size:12px;color:var(--muted);cursor:pointer;user-select:none;
+th{{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;
+color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;
+border-bottom:1px solid var(--line-strong)}}
+th.num,td.num{{text-align:right;font-variant-numeric:tabular-nums;
 white-space:nowrap}}
-td.num{{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}}
+tbody tr:hover{{background:var(--surface-subtle)}}
+tbody tr:last-child td{{border-bottom:none}}
+.tag{{display:inline-block;padding:2px 7px;border-radius:4px;font-size:11px;
+font-weight:600;white-space:nowrap}}
+.tag.up{{background:var(--danger-soft);color:var(--danger)}}
+.tag.warn{{background:var(--warn-soft);color:var(--warn)}}
+.tag.neutral{{background:var(--surface-subtle);color:var(--muted)}}
 .empty-cell{{text-align:center;padding:24px}}
-@media(max-width:900px){{.cols-4{{grid-template-columns:repeat(2,1fr)}}}}
-@media(max-width:640px){{main{{padding:16px 12px 40px}}
-.cols-4,.movers-grid{{grid-template-columns:1fr}}}}
+@media(max-width:900px){{
+.cols-4{{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px}}
+.ledger-item:nth-child(odd){{border-left:none;padding-left:0}}
+.ledger-item:nth-child(even){{padding-right:0}}
+.toolbar-hint{{display:none}}
+}}
+@media(max-width:640px){{
+.topbar-inner{{padding:10px 14px;gap:8px}}
+.nav{{width:100%;gap:2px}}
+.nav-link{{padding:5px 8px;font-size:12px}}
+main{{padding:18px 14px 48px}}
+.page-head{{flex-direction:column;align-items:flex-start}}
+.card{{padding:16px}}
+.chart-card{{padding:0}}
+.chart-toolbar{{padding:12px 14px;flex-direction:column;align-items:flex-start}}
+.chart-toolbar-group{{width:100%}}
+.segmented{{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}}
+.seg-btn{{text-align:center;padding:6px 8px}}
+.cols-4,.movers-grid{{grid-template-columns:1fr;row-gap:0}}
+.ledger-item{{border-left:none;border-top:1px solid var(--line);padding:12px 0}}
+.ledger-item:first-child{{border-top:none;padding-top:0}}
+.ledger-item:last-child{{padding-bottom:0}}
+.movers-grid{{gap:16px}}
+.filters{{flex-direction:column}}
+.filters input,.filters select{{width:100%;min-width:0}}
+.reset-btn{{margin-left:0}}
+}}
 </style>
 </head>
 <body>
+{topbar_html}
 <main>
-<header class="topbar">
+<header class="page-head">
 <div>
 <h1>Historical Spend Profile</h1>
-<div class="meta"><span>{freshness}</span>
-<span class="pill neutral">{window}-day rolling average</span>{cap_badge}</div>
+<div class="meta-caption">{meta_caption}</div>
 </div>
 <div class="actions">
 <a class="btn" href="#explorer">Jump to Explorer</a>
-<a class="btn primary" id="outliers-csv-link" href="{csv_href}"
+<a class="btn" id="outliers-csv-link" href="{csv_href}"
  download="outliers.csv">Download Outliers CSV</a>
 </div>
 </header>
 {accounts_html}
 {kpi_html}
 <section class="card chart-card" aria-label="Interactive Spend Charts">
+{toolbar_html}
 {chart_html}
 </section>
 {explorer_html}
@@ -1870,10 +3087,23 @@ def write_spend_chart(
     marker_trace_idx: Optional[int] = None
     marker_df: Optional[pd.DataFrame] = None
     category_trace_indices: list[int] = []
+    heatmap_trace_idx: Optional[int] = None
+    shared_x_traces: list[int] = []
+    shared_dates = (
+        _format_dates(pd.Series(sorted(spend_data["Date"].unique())))
+        if not spend_data.empty
+        else []
+    )
     categories = sorted(spend_data["Category"].unique()) if not spend_data.empty else []
     if include_total_spend and not total_spend.empty and row_map["total"] is not None:
         total_trace_idx = len(fig.data)
-        _add_total_spend_trace(fig, total_spend, include_customdata=include_customdata)
+        _add_total_spend_trace(
+            fig,
+            total_spend,
+            include_customdata=include_customdata,
+            shared_dates=shared_dates,
+            shared_x_traces=shared_x_traces,
+        )
         candidate_idx = len(fig.data)
         marker_df = _add_outlier_markers(
             fig,
@@ -1894,7 +3124,8 @@ def write_spend_chart(
             categories,
             category_colors,
             row=row_map["category"],
-            include_customdata=include_customdata,
+            shared_dates=shared_dates,
+            shared_x_traces=shared_x_traces,
         )
         category_trace_indices = list(range(start_idx, len(fig.data)))
         if (
@@ -1908,9 +3139,13 @@ def write_spend_chart(
                 categories,
                 category_colors,
                 row=row_map["share"],
+                shared_dates=shared_dates,
+                shared_x_traces=shared_x_traces,
             )
         if include_heatmap and row_map["heatmap"] is not None:
-            _add_monthly_heatmap(fig, monthly_spend, row=row_map["heatmap"])
+            heatmap_trace_idx = _add_monthly_heatmap(
+                fig, monthly_spend, row=row_map["heatmap"]
+            )
 
     _log(
         job_id,
@@ -1920,7 +3155,8 @@ def write_spend_chart(
     )
 
     stage_start = time.perf_counter()
-    updatemenus = _build_mode_updatemenus(
+    date_bounds = _daily_date_bounds(spend_data)
+    mode_trace_indices, mode_y = _build_mode_y_payload(
         total_spend=total_spend,
         spend_data=spend_data,
         categories=categories,
@@ -1933,15 +3169,25 @@ def write_spend_chart(
         fig,
         row_map,
         num_rows=len(titles),
-        updatemenus=updatemenus,
-        date_bounds=_daily_date_bounds(spend_data),
+        categories=categories,
+        date_bounds=date_bounds,
     )
-    chart_html = fig.to_html(
-        include_plotlyjs="cdn",
-        full_html=False,
-        config={"responsive": True, "displaylogo": False},
-        validate=False,
+    chart_html = _serialize_chart_html(
+        fig, shared_dates=shared_dates, shared_x_traces=shared_x_traces
     )
+    chart_sync = _build_chart_sync_payload(
+        fig=fig,
+        row_map=row_map,
+        monthly_spend=monthly_spend,
+        spend_data=spend_data,
+        categories=categories,
+        category_trace_indices=category_trace_indices,
+        heatmap_trace_idx=heatmap_trace_idx,
+        date_bounds=date_bounds,
+        mode_trace_indices=mode_trace_indices,
+        mode_y=mode_y,
+    )
+    del fig, share_data, total_spend, monthly_spend, marker_df, mode_y
     full_html = _render_report_html(
         chart_html,
         kpis=build_kpi_summary(spend_data),
@@ -1949,12 +3195,15 @@ def write_spend_chart(
         explorer_data=build_explorer_payload(
             spend_data, txns=txns, outlier_report=outlier_report
         ),
+        chart_sync=chart_sync,
         window=window,
         cap=spend_data.attrs.get(CAP_ATTR),
         outlier_csv_url=outlier_csv_url,
     )
+    del chart_html, chart_sync
     _log(job_id, "Writing chart HTML to %s", output_path)
     _atomic_write_text(output_path, full_html)
+    del full_html
     _log(
         job_id,
         "Wrote chart HTML to %s in %s (size=%s bytes)",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gc
 import hmac
 import json
 import logging
@@ -16,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock, RLock, Thread
 from typing import Any, Optional
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pandas as pd
@@ -92,6 +93,7 @@ _job_state_lock = Lock()
 _plaid_approval_lock = Lock()
 _plaid_state_lock = RLock()
 _launch_nonce_lock = Lock()
+_outlier_csv_cache_lock = Lock()
 
 _SCRAPE_FRESHNESS_WINDOW = timedelta(
     seconds=int(os.getenv("SCRAPE_FRESHNESS_SECONDS", "900"))
@@ -165,6 +167,18 @@ _last_terminal_scrape_job: Optional[ScrapeJob] = None
 _scrape_status_cache_ts: float = 0.0
 _scrape_status_cache_job: Optional[ScrapeJob] = None
 _launch_nonces: dict[str, tuple[str, float]] = {}
+_outlier_csv_cache_key: Optional[tuple[str, int, int]] = None
+_outlier_csv_cache_rows: tuple[dict[str, str], ...] = ()
+
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#1d5b49"/>'
+    '<path d="M8 21.5V10.5h3.2l4.8 6.4 4.8-6.4H24v11h-2.8v-6.7l-4.5 5.9h-1.4'
+    'l-4.5-5.9v6.7H8z" fill="#fffefb"/>'
+    "</svg>"
+)
+_FAVICON_DATA_URI = f"data:image/svg+xml,{quote(_FAVICON_SVG, safe='')}"
+_FAVICON_TAG = f'<link rel="icon" type="image/svg+xml" href="{_FAVICON_DATA_URI}">'
 
 
 def _format_currency(amount: object) -> str:
@@ -177,7 +191,26 @@ def _format_currency(amount: object) -> str:
     return f"${value:,.2f}"
 
 
+def _format_human_time(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    month = dt.strftime("%b")
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{month} {dt.day}, {dt.year} {hour}:{dt.minute:02d} {ampm} UTC"
+
+
 app.jinja_env.filters["currency"] = _format_currency
+app.jinja_env.filters["human_time"] = _format_human_time
 
 
 @app.before_request
@@ -196,7 +229,7 @@ def _apply_security_headers(response: Response) -> Response:
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-    response.headers.setdefault("Cache-Control", "no-store")
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -530,14 +563,22 @@ def _terminalize_stale_scrape_job(job: ScrapeJob) -> None:
     _save_durable_scrape_job(job)
 
 
-def _load_last_scrape_at() -> Optional[datetime]:
+def _load_last_scrape_at_from_sheet(sheet: Any) -> Optional[datetime]:
     try:
-        sheet = report_publisher.open_configured_spreadsheet()
         settings_ws = sheet.worksheet_by_title(title=config.GLOBAL.SETTINGS_SHEET_TITLE)
         return remote.read_last_scrape_at(settings_ws)
     except Exception as exc:  # pragma: no cover - best effort freshness hint
         logger.info("Could not read last scrape timestamp: %s", exc)
         return None
+
+
+def _load_last_scrape_at() -> Optional[datetime]:
+    try:
+        sheet = report_publisher.open_configured_spreadsheet()
+    except Exception as exc:  # pragma: no cover - best effort freshness hint
+        logger.info("Could not read last scrape timestamp: %s", exc)
+        return None
+    return _load_last_scrape_at_from_sheet(sheet)
 
 
 def _scrape_is_fresh(last_scrape_at: Optional[datetime]) -> bool:
@@ -585,6 +626,7 @@ def _run_generate_job(job_id: str) -> None:
                 _current_job.error = str(exc)
     finally:
         _mark_terminal(job)
+        gc.collect()
 
 
 def _status_payload() -> dict[str, object]:
@@ -625,6 +667,11 @@ def _scrape_status_payload() -> dict[str, object]:
 @app.get("/health")
 def health() -> Response:
     return jsonify({"status": "ok"})
+
+
+@app.get("/favicon.ico")
+def favicon() -> Response:
+    return Response(_FAVICON_SVG, mimetype="image/svg+xml")
 
 
 @app.post("/auth/launch")
@@ -681,6 +728,32 @@ def auth_exchange() -> Response | tuple[Response, int]:
     return redirect(entry[0], code=302)  # type: ignore[return-value]
 
 
+def _accepts_gzip() -> bool:
+    raw = request.headers.get("Accept-Encoding", "")
+    for part in raw.split(","):
+        encoding, _, params = part.strip().lower().partition(";")
+        if encoding.strip() != "gzip":
+            continue
+        if not params:
+            return True
+        q_match = re.search(r"q\s*=\s*([0-9.]+)", params)
+        if q_match is None or float(q_match.group(1)) > 0:
+            return True
+    return False
+
+
+def _should_serve_gzip_report(report_dir: Path, filename: str) -> bool:
+    if filename != report_publisher.SPEND_REPORT_FILENAME or not _accepts_gzip():
+        return False
+    gz_path = report_dir / report_publisher.SPEND_REPORT_GZ_FILENAME
+    if not gz_path.exists():
+        return False
+    html_path = report_dir / filename
+    if html_path.exists() and gz_path.stat().st_mtime_ns < html_path.stat().st_mtime_ns:
+        return False
+    return True
+
+
 @app.get("/reports/<path:filename>")
 def serve_report(filename: str) -> Response | tuple[Response, int]:
     if not _is_authenticated():
@@ -693,7 +766,23 @@ def serve_report(filename: str) -> Response | tuple[Response, int]:
         report_publisher.OUTLIER_REPORT_FILENAME,
     }:
         return jsonify({"error": "not found"}), 404
-    return send_from_directory(_report_dir(), filename)
+    report_dir = _report_dir()
+    if _should_serve_gzip_report(report_dir, filename):
+        response = send_from_directory(
+            report_dir,
+            report_publisher.SPEND_REPORT_GZ_FILENAME,
+            mimetype="text/html",
+        )
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers["Cache-Control"] = "no-store"
+        response.vary.add("Accept-Encoding")
+        return response
+    response = send_from_directory(report_dir, filename)
+    response.headers["Cache-Control"] = "no-store"
+    if filename == report_publisher.SPEND_REPORT_FILENAME:
+        response.vary.add("Accept-Encoding")
+    return response
 
 
 @app.post("/generate")
@@ -897,6 +986,28 @@ def _is_merging_stalled(item: dict[str, Any]) -> bool:
     return age >= _MERGING_STALE_AFTER
 
 
+def _connection_display(
+    status: str, last_error: str, stalled_merge: bool
+) -> tuple[str, str, str]:
+    if last_error:
+        if last_error == "account_access_required":
+            msg = (
+                "Plaid cannot access the linked accounts. "
+                "Reconnect and select the original accounts."
+            )
+        else:
+            msg = "Bank sync could not connect. Reconnect to restore access."
+        return "error", "Needs reconnect", msg
+    if status == "active":
+        return "ok", "Connected", ""
+    if status == "pending_review":
+        return "warn", "Pending review", ""
+    if status == "merging":
+        label = "Merge interrupted" if stalled_merge else "Merging"
+        return "warn", label, ""
+    return "muted", status.replace("_", " ").capitalize(), ""
+
+
 def _connection_rows(state: dict[str, Any]) -> list[dict[str, object]]:
     """Return display-safe summaries of stored Plaid Items."""
     rows = []
@@ -905,18 +1016,25 @@ def _connection_rows(state: dict[str, Any]) -> list[dict[str, object]]:
         names = sorted(_selected_account_names(item))
         stalled_merge = _is_merging_stalled(item)
         can_remove = status != "merging" or not _plaid_approval_lock.locked()
+        last_error = str(item.get("last_error") or "")
+        status_kind, status_label, error_message = _connection_display(
+            status, last_error, stalled_merge
+        )
         rows.append(
             {
                 "id": item_id,
                 "institution_name": str(item.get("institution_name") or ""),
                 "status": status,
+                "status_kind": status_kind,
+                "status_label": status_label,
+                "error_message": error_message,
                 "accounts": names,
                 "created_at": str(item.get("created_at", "")),
                 "last_sync_at": str(item.get("last_sync_at", "")),
                 "can_remove": can_remove,
                 "stalled_merge": stalled_merge,
                 "can_delete_rows": bool(item.get("imported_transaction_ids")),
-                "last_error": str(item.get("last_error") or ""),
+                "last_error": last_error,
                 "can_reconnect": status == "active",
                 "can_review": status in {"pending_review", "merging"},
             }
@@ -1053,15 +1171,33 @@ def _parse_positive_int(raw: Optional[str], *, default: int, maximum: int) -> in
 
 
 def _read_outlier_csv_rows() -> tuple[bool, list[dict[str, str]]]:
+    global _outlier_csv_cache_key, _outlier_csv_cache_rows
     outlier_path = _report_dir() / report_publisher.OUTLIER_REPORT_FILENAME
-    if not outlier_path.exists():
+    try:
+        stat = outlier_path.stat()
+    except OSError:
         return False, []
+    key = (str(outlier_path), stat.st_mtime_ns, stat.st_size)
+    with _outlier_csv_cache_lock:
+        if _outlier_csv_cache_key == key:
+            return True, list(_outlier_csv_cache_rows)
     try:
         with outlier_path.open("r", encoding="utf-8", newline="") as handle:
-            return True, list(csv.DictReader(handle))
+            rows = list(csv.DictReader(handle))
     except OSError as exc:
         logger.warning("Could not read outlier CSV: %s", exc)
         return False, []
+    rows.sort(
+        key=lambda row: (
+            str(row.get("Date") or ""),
+            abs(_safe_float(row.get("Amount"))),
+        ),
+        reverse=True,
+    )
+    with _outlier_csv_cache_lock:
+        _outlier_csv_cache_key = key
+        _outlier_csv_cache_rows = tuple(rows)
+    return True, rows
 
 
 def _matches_row_filter(row: dict[str, str], *, category: str, query: str) -> bool:
@@ -1177,12 +1313,45 @@ def _file_metadata(filename: str) -> dict[str, object]:
     }
 
 
-def _safe_dashboard_state() -> tuple[dict[str, Any], Optional[str]]:
+def _load_dashboard_sheet_data() -> (
+    tuple[dict[str, Any], Optional[str], Optional[datetime], bool]
+):
+    """Open Google Sheets at most once per GET / and populate scrape cache."""
+    global _scrape_status_cache_ts, _scrape_status_cache_job
     try:
-        return plaid_source.SheetStateStore(_open_plaid_sheet()).load(), None
+        sheet = _open_plaid_sheet()
+    except Exception as exc:
+        logger.info("Dashboard could not open Sheets: %s", exc)
+        return {"items": {}}, str(exc), None, False
+
+    state: dict[str, Any] = {"items": {}}
+    state_error: Optional[str] = None
+    state_loaded = False
+    try:
+        state = plaid_source.SheetStateStore(sheet).load()
+        durable_job = _scrape_job_from_state(state.get("scrape_job"))
+        with _job_state_lock:
+            _scrape_status_cache_ts = time.monotonic()
+            _scrape_status_cache_job = durable_job
+        state_loaded = True
     except Exception as exc:
         logger.info("Dashboard could not load Plaid state: %s", exc)
-        return {"items": {}}, str(exc)
+        state_error = str(exc)
+
+    if hasattr(sheet, "worksheet_by_title"):
+        last_scrape = _load_last_scrape_at_from_sheet(sheet)
+    else:
+        last_scrape = _load_last_scrape_at()
+    return state, state_error, last_scrape, state_loaded
+
+
+def _dashboard_scrape_status(state_loaded: bool) -> dict[str, object]:
+    if state_loaded:
+        return _scrape_status_payload()
+    chosen = _select_latest_scrape_job(None, _get_scrape_job_snapshot())
+    if chosen is None:
+        return {"state": "idle", "active": False}
+    return chosen.to_dict()
 
 
 @app.get("/")
@@ -1194,18 +1363,16 @@ def dashboard_hub() -> Response | tuple[Response, int]:
     if redirected is not None:
         return redirected
     csrf_token = _ensure_csrf_token()
-    state, state_error = _safe_dashboard_state()
-    last_scrape = _load_last_scrape_at()
+    state, state_error, last_scrape, state_loaded = _load_dashboard_sheet_data()
     return Response(
-        render_template_string(
+        _render_page(
             _DASHBOARD_HUB_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("dashboard"),
             csrf_token=csrf_token,
             report_meta=_file_metadata(report_publisher.SPEND_REPORT_FILENAME),
             outlier_meta=_file_metadata(report_publisher.OUTLIER_REPORT_FILENAME),
             generate_status=_status_payload(),
-            scrape_status=_scrape_status_payload(),
+            scrape_status=_dashboard_scrape_status(state_loaded),
             last_scrape_at=last_scrape.isoformat() if last_scrape else "",
             scrape_age_seconds=_scrape_age_seconds(last_scrape),
             scrape_is_fresh=_scrape_is_fresh(last_scrape),
@@ -1227,9 +1394,8 @@ def plaid_connections() -> Response | tuple[Response, int]:
     csrf_token = _ensure_csrf_token()
     state = plaid_source.SheetStateStore(_open_plaid_sheet()).load()
     return Response(
-        render_template_string(
+        _render_page(
             _PLAID_CONNECTIONS_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connections"),
             csrf_token=csrf_token,
             connections=_connection_rows(state),
@@ -1467,9 +1633,8 @@ def _connect_conflict_response(
     link_in_progress: bool = False,
 ) -> tuple[Response, int]:
     if _is_html_request():
-        html = render_template_string(
+        html = _render_page(
             _PLAID_CONNECT_CONFLICT_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connect"),
             error=error,
             use_reserve_required=use_reserve_required,
@@ -1525,9 +1690,8 @@ def plaid_connect() -> Response | tuple[Response, int]:
     session["plaid_link_token"] = link["link_token"]
     _ensure_csrf_token()
     return Response(
-        render_template_string(
+        _render_page(
             _PLAID_CONNECT_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connect"),
             token=link["link_token"],
             redirect_uri="",
@@ -1719,9 +1883,8 @@ def plaid_review(item_id: Optional[str] = None) -> Response | tuple[Response, in
         {str(account).strip() for account in raw_accounts if str(account).strip()}
     )
     return Response(
-        render_template_string(
+        _render_page(
             _PLAID_REVIEW_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connections"),
             csrf_token=csrf_token,
             item_id=resolved_id,
@@ -1822,9 +1985,8 @@ def plaid_reauth(item_id: str) -> Response | tuple[Response, int]:
     session.pop("plaid_link_authorized", None)
     _ensure_csrf_token()
     return Response(
-        render_template_string(
+        _render_page(
             _PLAID_REAUTH_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connections"),
             token=link["link_token"],
             flow_id=session["plaid_link_flow_id"],
@@ -2040,9 +2202,8 @@ def plaid_oauth_redirect() -> Response:
         )
     is_reauth = bool(session.get("plaid_reauth_item_id"))
     return Response(
-        render_template_string(
+        _render_page(
             _PLAID_OAUTH_REDIRECT_TEMPLATE,
-            shared_css=_SHARED_CSS,
             nav_html=_render_nav("connections"),
             token=token,
             flow_id=session.get("plaid_link_flow_id", ""),
@@ -2051,6 +2212,16 @@ def plaid_oauth_redirect() -> Response:
             ),
             is_reauth=is_reauth,
         )
+    )
+
+
+def _render_page(template: str, **context: Any) -> str:
+    return render_template_string(
+        template,
+        shared_css=_SHARED_CSS,
+        shared_js=_SHARED_JS,
+        favicon_tag=_FAVICON_TAG,
+        **context,
     )
 
 
@@ -2068,247 +2239,426 @@ def _render_nav(active: str) -> str:
     return (
         '<header class="topbar"><div class="topbar-inner">'
         '<a class="brand" href="/">My Transactions</a>'
-        f'<nav class="nav">{"".join(items)}</nav>'
+        f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
         "</div></header>"
     )
 
 
 def _render_notice_page(title: str, message: str) -> str:
-    return render_template_string(
-        """<!doctype html><title>{{ title }}</title>
+    return _render_page(
+        """<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><title>{{ title }}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
+</head><body>
 {{ nav_html|safe }}
 <main><section class="card"><h1>{{ title }}</h1>
 <p class="lede">{{ message }}</p>
 <div class="actions"><a class="btn primary" href="/">Back to Dashboard</a>
 <a class="btn secondary" href="/plaid/connections">Plaid Connections</a></div>
-</section></main>""",
+</section></main></body></html>""",
         title=title,
         message=message,
-        shared_css=_SHARED_CSS,
         nav_html=_render_nav(""),
     )
 
 
 _SHARED_CSS = """
-:root{color-scheme:light;font-family:Inter,ui-sans-serif,system-ui,sans-serif;
---ink:#14213d;--muted:#667085;--line:#e6eaf0;--canvas:#f6f8fb;--mint:#0e7a62;
---mint-soft:#e9f7f2;--amber:#92400e;--amber-soft:#fffbeb;
---red:#991b1b;--red-soft:#fef2f2}
+:root{color-scheme:light;--bg:#f6f4ef;--surface:#fffefb;
+--surface-subtle:#f1eee7;--ink:#1c1917;--ink-soft:#44403c;--muted:#6e685f;
+--line:#e4dfd5;--line-strong:#cec7ba;--accent:#1d5b49;--accent-hover:#154638;
+--accent-soft:#e9f2ee;--danger:#a63a2b;--danger-soft:#faece9;--warn:#8a5a18;
+--warn-soft:#fbf4e4;--good:#1d5b49;--good-soft:#e9f2ee;--radius-sm:6px;
+--radius:10px;--font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text",
+"Segoe UI",system-ui,sans-serif;--font-serif:"Iowan Old Style",
+"Palatino Linotype",Georgia,ui-serif,serif}
+[hidden]{display:none !important}
 *{box-sizing:border-box}
-body{margin:0;background:var(--canvas);color:var(--ink);line-height:1.5}
-.topbar{background:#fff;border-bottom:1px solid var(--line);
-position:sticky;top:0;z-index:10}
-.topbar-inner{max-width:980px;margin:auto;padding:12px 24px;display:flex;
-align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.brand{font-weight:800;font-size:16px;color:var(--ink);text-decoration:none;
-letter-spacing:-.02em}
-.nav{display:flex;gap:8px;flex-wrap:wrap}
-.nav-link{text-decoration:none;color:var(--muted);font-size:14px;
-font-weight:600;padding:6px 10px;border-radius:8px}
-.nav-link:hover,.nav-link.active{background:var(--mint-soft);color:var(--mint)}
-main{max-width:980px;margin:auto;padding:32px 24px 72px}
-.eyebrow{color:var(--mint);font-size:12px;font-weight:800;letter-spacing:.12em;
-text-transform:uppercase}
-h1{font-size:30px;letter-spacing:-.03em;margin:6px 0 8px}
-h2{font-size:19px;margin:0 0 10px}h3{font-size:15px;margin:16px 0 8px}
-.lede{color:var(--muted);font-size:15px;margin:0 0 18px}
-.muted{color:var(--muted)}.danger{color:var(--red)}.ok{color:var(--mint)}
-.card{background:#fff;border:1px solid var(--line);border-radius:16px;
-padding:22px;margin:16px 0;box-shadow:0 6px 20px #14213d08}
-.grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
-.metric{padding:14px;background:#fbfcfe;border:1px solid var(--line);
-border-radius:12px}
-.metric b{display:block;font-size:24px;letter-spacing:-.03em}
-.metric span{font-size:12px;color:var(--muted)}
-.pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;
-font-weight:700;text-transform:uppercase;letter-spacing:.06em;
-background:var(--mint-soft);color:var(--mint)}
-.pill.warn{background:var(--amber-soft);color:var(--amber)}
-.pill.err{background:var(--red-soft);color:var(--red)}
-.notice{background:var(--amber-soft);border:1px solid #f4d7a5;
-border-radius:12px;padding:12px 14px;color:var(--amber);margin:12px 0;
-font-size:14px}
-.banner{background:#f8fafc;border:1px solid var(--line);border-radius:12px;
-padding:12px 14px;margin:12px 0;font-size:14px;min-height:20px}
-.banner.ok{background:var(--mint-soft);border-color:#a7f3d0;color:#065f46}
-.banner.err{background:var(--red-soft);border-color:#fecaca;color:var(--red)}
+body{margin:0;background:var(--bg);color:var(--ink);
+font-family:var(--font-sans);font-size:14px;line-height:1.55;overflow-x:clip;
+-webkit-font-smoothing:antialiased}
+:is(a,button,input,select,summary):focus-visible{outline:2px solid var(--accent);
+outline-offset:2px}
+.topbar{background:rgba(255,254,251,.92);backdrop-filter:blur(8px);
+-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line);
+position:sticky;top:0;z-index:20}
+.topbar-inner{max-width:1120px;margin:0 auto;padding:12px 24px;display:flex;
+align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.brand{font-family:var(--font-serif);font-weight:600;font-size:17px;
+color:var(--ink);text-decoration:none;letter-spacing:-.01em}
+.nav{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.nav-link{text-decoration:none;color:var(--muted);font-size:13.5px;
+font-weight:500;padding:6px 10px;border-radius:var(--radius-sm);
+transition:background .15s,color .15s}
+.nav-link:hover{background:var(--surface-subtle);color:var(--ink)}
+.nav-link.active{background:var(--accent-soft);color:var(--accent);
+font-weight:600}
+main{max-width:1120px;margin:0 auto;padding:28px 24px 72px;min-width:0}
+h1{font-family:var(--font-serif);font-size:28px;font-weight:600;
+letter-spacing:-.02em;line-height:1.2;margin:0 0 6px;color:var(--ink)}
+h2{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:0 0 8px;
+color:var(--ink)}
+h3{font-size:14px;font-weight:600;margin:18px 0 8px;color:var(--ink-soft)}
+.lede{color:var(--muted);font-size:14.5px;margin:0 0 18px;max-width:68ch}
+.muted{color:var(--muted)}.danger{color:var(--danger)}.ok{color:var(--good)}
+.tabular{font-variant-numeric:tabular-nums}
+.page-header{display:flex;justify-content:space-between;align-items:flex-end;
+gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.page-header-main{min-width:0;flex:1 1 280px}
+.page-meta{color:var(--muted);font-size:13.5px;margin:4px 0 0;
+font-variant-numeric:tabular-nums}
+.card{background:var(--surface);border:1px solid var(--line);
+border-radius:var(--radius);padding:20px 22px;margin:16px 0;
+box-shadow:0 1px 2px rgba(28,25,23,.04);min-width:0}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.grid-2>*{min-width:0}
+.ledger-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+background:var(--surface);border:1px solid var(--line);
+border-radius:var(--radius);margin:16px 0;
+box-shadow:0 1px 2px rgba(28,25,23,.04);overflow:hidden}
+.ledger-cell{padding:16px 18px;min-width:0}
+.ledger-cell+.ledger-cell{border-left:1px solid var(--line)}
+.ledger-cell b{display:block;font-size:24px;font-weight:600;
+letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--ink);
+line-height:1.2}
+.ledger-cell span{display:block;font-size:12.5px;color:var(--muted);
+margin-top:4px}
+.status-badge{display:inline-flex;align-items:center;gap:6px;font-size:13px;
+font-weight:500;color:var(--ink-soft);white-space:nowrap}
+.status-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;
+background:var(--muted)}
+.status-badge.ok{color:var(--good)}
+.status-badge.ok .status-dot{background:var(--good)}
+.status-badge.warn{color:var(--warn)}
+.status-badge.warn .status-dot{background:var(--warn)}
+.status-badge.error{color:var(--danger)}
+.status-badge.error .status-dot{background:var(--danger)}
+.list-rows{margin-top:12px;border-top:1px solid var(--line)}
+.list-row{display:flex;justify-content:space-between;align-items:flex-start;
+gap:16px;padding:14px 0;border-bottom:1px solid var(--line);min-width:0}
+.list-row:last-child{border-bottom:0;padding-bottom:2px}
+.list-row-main{min-width:0;flex:1 1 auto}
+.list-row-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.list-row-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+flex-shrink:0}
+.notice{background:var(--warn-soft);border:1px solid #e7d1a7;
+border-radius:var(--radius-sm);padding:11px 14px;color:var(--warn);
+margin:12px 0;font-size:13.5px}
+.banner{background:var(--surface-subtle);border:1px solid var(--line);
+border-radius:var(--radius-sm);padding:10px 14px;margin:12px 0 0;
+font-size:13.5px;color:var(--ink-soft)}
+.banner.ok{background:var(--good-soft);border-color:#bfd9ce;color:var(--good)}
+.banner.err{background:var(--danger-soft);border-color:#e4b5ad;
+color:var(--danger)}
 .actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;
 margin-top:14px}
 button,.btn{display:inline-flex;align-items:center;justify-content:center;
-gap:6px;border:0;border-radius:10px;padding:10px 14px;font:inherit;
-font-size:14px;font-weight:700;cursor:pointer;text-decoration:none}
-.btn.primary,button.primary{background:var(--mint);color:#fff}
-.btn.dark,button.dark{background:var(--ink);color:#fff}
-.btn.secondary,button.secondary{background:#edf1f6;color:var(--ink)}
-.btn.danger-btn,button.danger-btn{background:var(--red-soft);color:var(--red)}
-button:disabled{opacity:.48;cursor:not-allowed}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
-th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;
-color:var(--muted)}
-td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-.table-wrap{overflow-x:auto}.filters{display:flex;gap:10px;flex-wrap:wrap;
-margin:10px 0}
-.filters input,.filters select{border:1px solid #cfd6e1;border-radius:9px;
-padding:8px 10px;font:inherit;font-size:14px;color:var(--ink);background:#fff}
-.account{display:grid;grid-template-columns:28px 1fr 1fr;gap:14px;
-align-items:center;border-top:1px solid var(--line);padding:16px 0}
+gap:6px;border:1px solid transparent;border-radius:var(--radius-sm);
+padding:8px 14px;font:inherit;font-size:13.5px;font-weight:600;
+cursor:pointer;text-decoration:none;white-space:nowrap;
+transition:background .15s,border-color .15s,color .15s}
+.btn.primary,button.primary{background:var(--accent);color:#fffefb;
+border-color:var(--accent)}
+.btn.primary:hover,button.primary:hover{background:var(--accent-hover);
+border-color:var(--accent-hover)}
+.btn.secondary,button.secondary{background:var(--surface);color:var(--ink);
+border-color:var(--line-strong)}
+.btn.secondary:hover,button.secondary:hover{background:var(--surface-subtle)}
+.btn.danger-btn,button.danger-btn{background:var(--surface);
+color:var(--danger);border-color:#d9a79f}
+.btn.danger-btn:hover,button.danger-btn:hover{background:var(--danger-soft);
+border-color:var(--danger)}
+.link-quiet{color:var(--muted);font-size:13px;font-weight:500;
+text-decoration:none;padding:4px 2px}
+.link-quiet:hover{color:var(--accent);text-decoration:underline}
+button:disabled,.btn.disabled{opacity:.45;cursor:not-allowed;
+pointer-events:none}
+.disclosure{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.disclosure summary{cursor:pointer;font-size:13px;font-weight:500;
+color:var(--muted);list-style:none;display:inline-flex;align-items:center;
+gap:6px;user-select:none}
+.disclosure summary::-webkit-details-marker{display:none}
+.disclosure summary::before{content:"\25B8";font-size:11px;
+transition:transform .15s}
+.disclosure[open] summary::before{transform:rotate(90deg)}
+.disclosure summary:hover{color:var(--ink)}
+.disclosure-body{margin-top:10px;padding:12px 14px;
+background:var(--surface-subtle);border-radius:var(--radius-sm)}
+.table-wrap{overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);
+vertical-align:top}
+th{font-size:11.5px;font-weight:600;text-transform:uppercase;
+letter-spacing:.04em;color:var(--muted);
+border-bottom-color:var(--line-strong)}
+tbody tr:hover{background:var(--surface-subtle)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;
+white-space:nowrap}
+.filters{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.filters input,.filters select{border:1px solid var(--line-strong);
+border-radius:var(--radius-sm);padding:8px 11px;font:inherit;font-size:13.5px;
+color:var(--ink);background:var(--surface);min-width:0}
+.filters input[type=search]{flex:1 1 240px}
+.account{display:grid;grid-template-columns:26px minmax(0,1fr) minmax(0,1fr);
+gap:14px;align-items:center;border-top:1px solid var(--line);padding:15px 0}
 .account:first-of-type{border-top:0}
-.account input[type=checkbox]{width:18px;height:18px;accent-color:var(--mint)}
-.plaid-name{font-weight:700}
-.subtle{font-size:13px;color:var(--muted);margin-top:2px}
-.field label{display:block;font-size:12px;font-weight:700;margin-bottom:6px}
-.field select,.field input{width:100%;border:1px solid #cfd6e1;
-border-radius:9px;padding:9px 10px;font:inherit;color:var(--ink)}
-.option{display:block;font-size:14px;margin:12px 0}
-.accounts{margin:10px 0;padding-left:20px}
+.account input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent)}
+.plaid-name{font-weight:600}
+.subtle{font-size:13px;color:var(--muted);margin-top:2px;
+overflow-wrap:anywhere}
+.field label{display:block;font-size:12px;font-weight:600;color:var(--muted);
+margin-bottom:5px}
+.field select,.field input{width:100%;border:1px solid var(--line-strong);
+border-radius:var(--radius-sm);padding:8px 10px;font:inherit;font-size:13.5px;
+color:var(--ink);background:var(--surface)}
+.option{display:flex;align-items:flex-start;gap:8px;font-size:13.5px;
+margin:6px 0 10px}
+.option input{margin-top:3px;accent-color:var(--accent)}
+.accounts{margin:8px 0 0;padding-left:18px;color:var(--ink-soft);
+font-size:13.5px;overflow-wrap:anywhere}
 .row-between{display:flex;justify-content:space-between;align-items:center;
-flex-wrap:wrap;gap:8px}
-.subcard{border:1px solid var(--line);border-radius:12px;padding:14px}
-@media(max-width:720px){main{padding:20px 14px}
-.grid-2{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}
-.account{grid-template-columns:26px 1fr}.field{grid-column:2}
-.actions{flex-direction:column;align-items:stretch}button,.btn{width:100%}}
+flex-wrap:wrap;gap:10px;min-width:0}
+.meta-inline{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+@media(max-width:720px){
+.topbar-inner{padding:10px 14px;gap:8px}
+main{padding:20px 14px 56px}.card{padding:16px}
+.grid-2{grid-template-columns:1fr}
+.ledger-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ledger-cell+.ledger-cell{border-left:0;border-top:1px solid var(--line)}
+.ledger-cell:nth-child(even){border-left:1px solid var(--line)}
+.ledger-cell:nth-child(2){border-top:0}
+.list-row{flex-direction:column;gap:10px}
+.list-row-actions{width:100%}
+.account{grid-template-columns:24px minmax(0,1fr)}.field{grid-column:2}
+.actions{flex-direction:column;align-items:stretch}
+.actions button,.actions .btn{width:100%}
+.filters{flex-direction:column}
+.filters input,.filters select{width:100%;flex:1 1 auto}}
+"""
+
+_SHARED_JS = """
+function formatLocal(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  const absStr = d.toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+  });
+  if (diffSec >= 0 && diffSec < 60) return absStr + ' (just now)';
+  if (diffSec >= 60 && diffSec < 3600) {
+    return absStr + ' (' + Math.floor(diffSec / 60) + 'm ago)';
+  }
+  if (diffSec >= 3600 && diffSec < 86400) {
+    return absStr + ' (' + Math.floor(diffSec / 3600) + 'h ago)';
+  }
+  return absStr;
+}
+function hydrateLocalTimes() {
+  for (const el of document.querySelectorAll('.local-time')) {
+    if (el.dataset.iso) el.textContent = formatLocal(el.dataset.iso);
+  }
+}
+async function parseJsonSafe(response) {
+  const text = await response.text();
+  if (!text) return {};
+  try { return JSON.parse(text); } catch (err) { return null; }
+}
+async function safeFetchJson(url, options, onStatus) {
+  const delays = [1500, 3000];
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      const response = await fetch(url, options || {});
+      const transient =
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504;
+      const data = await parseJsonSafe(response);
+      if (transient && data === null && attempt < delays.length) {
+        if (onStatus) {
+          onStatus(attempt === 0
+            ? 'Waking server\u2026'
+            : 'Still waking server, retrying\u2026');
+        }
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+        continue;
+      }
+      return {
+        ok: response.ok && data !== null,
+        status: response.status,
+        data: data || {},
+        parseError: data === null
+      };
+    } catch (err) {
+      if (attempt < delays.length) {
+        if (onStatus) {
+          onStatus(attempt === 0
+            ? 'Waking server\u2026'
+            : 'Still waking server, retrying\u2026');
+        }
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+        continue;
+      }
+      return { ok: false, status: 0, data: {}, networkError: true };
+    }
+  }
+  return { ok: false, status: 0, data: {}, networkError: true };
+}
 """
 
 
 _DASHBOARD_HUB_TEMPLATE = """<!doctype html>
-<title>My Transactions Dashboard</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spend Dashboard — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="csrf-token" content="{{ csrf_token }}">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
-  <div class="eyebrow">Personal Finance Hub</div>
-  <h1>Spend Dashboard &amp; Sync Control</h1>
-  <p class="lede">Review spend reports, run Plaid syncs, and monitor
-  connected bank health.</p>
-
-  <div class="grid-2">
-    <section class="card">
-      <h2>Latest Spend Report</h2>
-      {% if report_meta.exists %}
-        <p class="muted">Updated:
-          <strong class="local-time" data-iso="{{ report_meta.updated_at }}">
-            {{ report_meta.updated_at }}
-          </strong>
-        </p>
-      {% else %}
-        <p class="muted">No published report found yet.
-        Run report generation below.</p>
-      {% endif %}
-      <div class="actions">
-        <a class="btn primary" href="/reports/spend_profile.html">
-          Open Spend Report</a>
-        <a class="btn secondary" href="/reports/outliers.csv">
-          Download Outliers CSV</a>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>Sync &amp; Report Jobs</h2>
-      <p class="muted">
-        Last scrape:
-        {% if last_scrape_at %}
-          <strong class="local-time" data-iso="{{ last_scrape_at }}">
-            {{ last_scrape_at }}
-          </strong>
-          <span class="pill {{ '' if scrape_is_fresh else 'warn' }}">
-            {{ 'Fresh' if scrape_is_fresh else 'Ready' }}
-          </span>
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1>Spend Dashboard</h1>
+      <p class="page-meta">
+        {% if report_meta.exists %}
+          Report updated
+          <span class="local-time" data-iso="{{ report_meta.updated_at }}">
+            {{ report_meta.updated_at|human_time }}</span>
         {% else %}
-          <strong>Unknown</strong>
+          No spend report generated yet
+        {% endif %}
+        &middot;
+        {% if last_scrape_at %}
+          Last bank sync
+          <span class="local-time" data-iso="{{ last_scrape_at }}">
+            {{ last_scrape_at|human_time }}</span>
+          {% if scrape_is_fresh %}
+            &middot; <span class="ok">Up to date</span>
+          {% endif %}
+        {% else %}
+          No bank sync recorded yet
         {% endif %}
       </p>
-      <div class="actions">
-        <button class="primary" id="btn-sync-report">
-          Sync &amp; Refresh Report</button>
-        <button class="dark" id="btn-run-scrape">Run Scrape</button>
-        <button class="secondary" id="btn-run-generate">
-          Generate Report</button>
-        <button class="secondary" id="btn-stop-poll" hidden>
-          Stop Polling</button>
-      </div>
-      <div id="job-banner" class="banner muted" aria-live="polite">
-        Scrape: {{ scrape_status.state }} · Report: {{ generate_status.state }}
-      </div>
-    </section>
+    </div>
+    <div>
+      {% if report_meta.exists %}
+        <a class="btn primary" href="/reports/spend_profile.html">
+          Open Spend Report</a>
+      {% else %}
+        <a class="btn primary disabled" aria-disabled="true"
+          href="/reports/spend_profile.html">Open Spend Report</a>
+      {% endif %}
+    </div>
   </div>
 
   <section class="card">
     <div class="row-between">
-      <h2 style="margin:0">Plaid Connection Health</h2>
-      <span class="pill">
-        {{ quota.used }} / {{ quota.standard_limit }} used ·
-        {{ quota.reserved }} reserved
-      </span>
+      <h2 style="margin:0">Sync &amp; Reports</h2>
+      {% if outlier_meta.exists %}
+        <a class="link-quiet" href="/reports/outliers.csv">
+          Download Outliers CSV</a>
+      {% endif %}
+    </div>
+    <div class="actions">
+      <button class="{{ 'primary' if not report_meta.exists else 'secondary' }}"
+        id="btn-sync-report">Sync &amp; Refresh Report</button>
+      <button class="secondary" id="btn-run-scrape">Sync banks</button>
+      <button class="secondary" id="btn-run-generate">Rebuild report</button>
+      <button class="secondary" id="btn-stop-poll" hidden>
+        Stop Polling</button>
+    </div>
+    {% set show_banner = scrape_status.active or generate_status.active
+      or scrape_status.state == 'failed'
+      or generate_status.state == 'failed' %}
+    <div id="job-banner" class="banner muted" aria-live="polite"
+      {% if not show_banner %}hidden{% endif %}></div>
+  </section>
+
+  <section class="card">
+    <div class="row-between">
+      <h2 style="margin:0">Connected Banks</h2>
+      <div class="meta-inline">
+        <span>{{ quota.used }} / {{ quota.standard_limit }} used &middot;
+          {{ quota.reserved }} reserved</span>
+        <a class="link-quiet" href="/plaid/connections">Manage</a>
+        <a class="link-quiet" href="/plaid/connect">Connect bank</a>
+      </div>
     </div>
     {% if state_error %}
       <div class="notice">
-        Could not load Plaid state from Sheets: {{ state_error }}
+        Could not load bank connections from Google Sheets right now.
       </div>
     {% endif %}
     {% if not connections %}
-      <p class="muted">No Plaid connections configured yet.</p>
+      <p class="muted" style="margin:12px 0 0">No bank connections yet.</p>
+      <div class="actions">
+        <a class="btn secondary" href="/plaid/connect">Connect a bank</a>
+      </div>
     {% else %}
-      <div class="grid-2" style="margin-top:12px">
+      <div class="list-rows">
         {% for conn in connections %}
-          {% set pcls = 'err' if conn.last_error else
-            ('warn' if conn.status != 'active' else '') %}
-          <div class="subcard">
-            <div class="row-between">
-              <strong>{{ conn.institution_name or 'Connected Institution' }}
-              </strong>
-              <span class="pill {{ pcls }}">{{ conn.status }}</span>
-            </div>
-            <div class="subtle">
-              {{ conn.accounts|join(', ') or 'No accounts selected' }}
-            </div>
-            {% if conn.last_sync_at %}
-              <div class="subtle">Last sync:
-                <span class="local-time" data-iso="{{ conn.last_sync_at }}">
-                  {{ conn.last_sync_at }}
+          <div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">
+                <strong>
+                  {{ conn.institution_name or 'Connected Institution' }}
+                </strong>
+                <span class="status-badge {{ conn.status_kind }}">
+                  <span class="status-dot"></span>{{ conn.status_label }}
                 </span>
               </div>
-            {% endif %}
-            {% if conn.last_error %}
-              <div class="danger" style="font-size:13px;margin-top:6px">
-                Error: {{ conn.last_error }}
+              <div class="subtle">
+                {{ conn.accounts|join(', ') or 'No accounts selected' }}
               </div>
-            {% endif %}
-            <div class="actions" style="margin-top:10px">
+              {% if conn.last_sync_at %}
+                <div class="subtle">Last sync
+                  <span class="local-time" data-iso="{{ conn.last_sync_at }}">
+                    {{ conn.last_sync_at|human_time }}</span>
+                </div>
+              {% endif %}
+              {% if conn.error_message %}
+                <div class="danger" style="font-size:13px;margin-top:4px">
+                  {{ conn.error_message }}
+                </div>
+              {% endif %}
+            </div>
+            <div class="list-row-actions">
               {% if conn.can_review %}
-                <a class="btn primary" href="/plaid/review/{{ conn.id }}">
-                  {{ 'Retry Merge' if conn.status == 'merging'
-                     else 'Review Import' }}
+                <a class="btn secondary" href="/plaid/review/{{ conn.id }}">
+                  {{ 'Retry merge' if conn.status == 'merging'
+                     else 'Review import' }}
                 </a>
               {% endif %}
               {% if conn.can_reconnect %}
-                <a class="btn secondary" href="/plaid/reauth/{{ conn.id }}">
-                  Reconnect</a>
+                {% if conn.last_error %}
+                  <a class="btn secondary" href="/plaid/reauth/{{ conn.id }}">
+                    Reconnect</a>
+                {% else %}
+                  <a class="link-quiet" href="/plaid/reauth/{{ conn.id }}">
+                    Reconnect</a>
+                {% endif %}
               {% endif %}
             </div>
           </div>
         {% endfor %}
       </div>
     {% endif %}
-    <div class="actions">
-      <a class="btn primary" href="/plaid/connect">Connect Bank</a>
-      <a class="btn secondary" href="/plaid/connections">Manage Connections</a>
-    </div>
   </section>
 
   <section class="card">
     <h2>Outliers &amp; Top Merchants Explorer</h2>
     <div class="filters">
       <input id="explorer-search" type="search"
-        placeholder="Filter merchant, category, or date…">
+        placeholder="Search merchant, category, or date…">
       <select id="explorer-view" aria-label="Explorer view">
         <option value="outliers">Outlier Transactions</option>
-        <option value="merchants">Top Merchants (from Outliers)</option>
+        <option value="merchants">Top Merchants</option>
       </select>
     </div>
     <div id="explorer-meta" class="subtle">Loading…</div>
@@ -2318,25 +2668,22 @@ _DASHBOARD_HUB_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
+hydrateLocalTimes();
+
 const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
 const banner = document.getElementById('job-banner');
 const stopBtn = document.getElementById('btn-stop-poll');
 const jobBtnIds = ['btn-sync-report', 'btn-run-scrape', 'btn-run-generate'];
 const jobButtons = jobBtnIds.map(id => document.getElementById(id));
+const initialScrape = {{ scrape_status|tojson }};
+const initialGenerate = {{ generate_status|tojson }};
 let pollTimer = null;
 let pollGen = 0;
 let chainReport = false;
 
-function formatLocal(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
-for (const el of document.querySelectorAll('.local-time')) {
-  el.textContent = formatLocal(el.dataset.iso);
-}
-
 function setBanner(text, cls) {
+  banner.hidden = false;
   banner.textContent = text;
   banner.className = 'banner ' + (cls || 'muted');
 }
@@ -2349,46 +2696,54 @@ function stopPolling() {
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   setBusy(false);
 }
+function humanProgress(jobType, state) {
+  if (jobType === 'scrape') {
+    return state === 'running'
+      ? 'Checking bank accounts…'
+      : 'Waking sync worker…';
+  }
+  return state === 'running'
+    ? 'Building spend report…'
+    : 'Starting report build…';
+}
 stopBtn.addEventListener('click', () => {
   chainReport = false;
   stopPolling();
-  setBanner('Polling stopped. Background jobs may still complete.', 'muted');
+  setBanner('Stopped tracking. Background work may still finish.', 'muted');
 });
 
 async function startJob(jobType) {
   stopPolling();
   setBusy(true);
   const myGen = pollGen;
-  setBanner('Starting ' + jobType + '…', 'muted');
-  try {
-    const r = await fetch('/' + jobType, {
-      method: 'POST',
-      headers: {'X-CSRF-Token': csrfToken}
-    });
-    const p = await r.json();
-    if (myGen !== pollGen) return;
-    if (r.status === 409 && (p.state === 'queued' || p.state === 'running')) {
-      setBanner(jobType + ' already ' + p.state + '. Tracking…', 'muted');
-      pollJob(jobType, myGen);
-      return;
-    }
-    if (!r.ok) {
-      chainReport = false;
-      stopPolling();
-      setBanner(jobType + ' failed: ' + (p.error || r.status), 'err');
-      return;
-    }
-    if (['skipped', 'succeeded', 'failed'].includes(p.state)) {
-      handleTerminal(jobType, p);
-      return;
-    }
-    setBanner(jobType + ' queued…', 'muted');
+  setBanner(humanProgress(jobType, 'queued'), 'muted');
+  const res = await safeFetchJson(
+    '/' + jobType,
+    { method: 'POST', headers: {'X-CSRF-Token': csrfToken} },
+    msg => { if (myGen === pollGen) setBanner(msg, 'muted'); }
+  );
+  if (myGen !== pollGen) return;
+  const p = res.data;
+  if (res.status === 409 && (p.state === 'queued' || p.state === 'running')) {
+    setBanner(humanProgress(jobType, p.state), 'muted');
     pollJob(jobType, myGen);
-  } catch (err) {
+    return;
+  }
+  if (!res.ok) {
     chainReport = false;
     stopPolling();
-    setBanner(jobType + ' error: ' + err.message, 'err');
+    const fallback = res.networkError
+      ? 'Could not reach server. Please retry.'
+      : 'Could not start job (HTTP ' + res.status + ').';
+    setBanner(p.error || fallback, 'err');
+    return;
   }
+  if (['skipped', 'succeeded', 'failed'].includes(p.state)) {
+    handleTerminal(jobType, p);
+    return;
+  }
+  setBanner(humanProgress(jobType, p.state), 'muted');
+  pollJob(jobType, myGen);
 }
 
 function handleTerminal(jobType, p) {
@@ -2396,18 +2751,24 @@ function handleTerminal(jobType, p) {
   if (p.state === 'succeeded' || p.state === 'skipped') {
     if (jobType === 'scrape' && chainReport) {
       chainReport = false;
-      setBanner('Scrape ' + p.state + '. Generating report…', 'ok');
+      const prefix = p.state === 'skipped'
+        ? 'Banks already up to date. '
+        : 'Banks synced. ';
+      setBanner(prefix + 'Building spend report…', 'ok');
       startJob('generate');
       return;
     }
     const when = formatLocal(p.last_successful_at || p.finished_at);
-    setBanner(jobType + ' ' + p.state + (when ? ' · ' + when : ''), 'ok');
+    const label = jobType === 'scrape'
+      ? (p.state === 'skipped' ? 'Banks already up to date' : 'Banks synced')
+      : 'Report updated';
+    setBanner(label + (when ? ' · ' + when : ''), 'ok');
     if (jobType === 'generate') loadExplorer();
     return;
   }
   chainReport = false;
-  const errMsg = p.error || 'Unknown error';
-  setBanner(jobType + ' ' + (p.state || 'failed') + ': ' + errMsg, 'err');
+  const label = jobType === 'scrape' ? 'Bank sync failed' : 'Report failed';
+  setBanner(label + (p.error ? ': ' + p.error : '.'), 'err');
 }
 
 function pollJob(jobType, gen) {
@@ -2418,17 +2779,20 @@ function pollJob(jobType, gen) {
     if (Date.now() > deadline) {
       chainReport = false;
       stopPolling();
-      setBanner('Stopped polling ' + jobType + ' after 12 minutes.', 'muted');
+      setBanner('Stopped tracking after 12 minutes. Refresh to check.', 'muted');
       return;
     }
     try {
       const r = await fetch('/' + jobType + '/status');
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const p = await r.json();
+      const p = await parseJsonSafe(r);
       if (gen !== pollGen) return;
+      if (r.status === 502 || r.status === 503 || r.status === 504 || !p) {
+        throw new Error('waking');
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
       errors = 0;
       if (p.state === 'queued' || p.state === 'running') {
-        setBanner(jobType + ' ' + p.state + '…', 'muted');
+        setBanner(humanProgress(jobType, p.state), 'muted');
         pollTimer = setTimeout(tick, 3000);
         return;
       }
@@ -2438,13 +2802,38 @@ function pollJob(jobType, gen) {
       if (errors > 4) {
         chainReport = false;
         stopPolling();
-        setBanner('Lost status contact: ' + err.message, 'err');
+        setBanner('Lost contact with server. Refresh to check status.', 'err');
         return;
+      }
+      if (err.message === 'waking') {
+        setBanner('Still waking server, retrying…', 'muted');
       }
       pollTimer = setTimeout(tick, 3000 * errors);
     }
   }
   pollTimer = setTimeout(tick, 3000);
+}
+
+if (initialScrape && initialScrape.active) {
+  setBusy(true);
+  setBanner(humanProgress('scrape', initialScrape.state), 'muted');
+  pollJob('scrape', pollGen);
+} else if (initialGenerate && initialGenerate.active) {
+  setBusy(true);
+  setBanner(humanProgress('generate', initialGenerate.state), 'muted');
+  pollJob('generate', pollGen);
+} else if (initialScrape && initialScrape.state === 'failed') {
+  setBanner(
+    'Last bank sync failed'
+      + (initialScrape.error ? ': ' + initialScrape.error : '.'),
+    'err'
+  );
+} else if (initialGenerate && initialGenerate.state === 'failed') {
+  setBanner(
+    'Last report build failed'
+      + (initialGenerate.error ? ': ' + initialGenerate.error : '.'),
+    'err'
+  );
 }
 
 document.getElementById('btn-sync-report').addEventListener('click', () => {
@@ -2462,10 +2851,17 @@ document.getElementById('btn-run-generate').addEventListener('click', () => {
 
 function formatAmt(val) {
   const n = Number(val || 0);
-  return (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2);
+  const abs = Math.abs(n).toLocaleString(undefined, {
+    minimumFractionDigits: 2, maximumFractionDigits: 2
+  });
+  return (n < 0 ? '-$' : '$') + abs;
 }
 
+let explorerGen = 0;
+let searchDebounce = null;
 async function loadExplorer() {
+  explorerGen += 1;
+  const myGen = explorerGen;
   const view = document.getElementById('explorer-view').value;
   const q = document.getElementById('explorer-search').value.trim();
   const meta = document.getElementById('explorer-meta');
@@ -2475,88 +2871,106 @@ async function loadExplorer() {
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   params.set('limit', '25');
-  try {
-    const r = await fetch('/api/' + view + '?' + params.toString());
-    const data = await r.json();
-    thead.textContent = '';
-    tbody.textContent = '';
-    if (!data.available) {
-      meta.textContent = 'No outlier report generated yet.';
-      return;
-    }
-    const items = view === 'outliers' ? (data.rows || []) : (data.merchants || []);
-    meta.textContent = 'Showing ' + items.length + ' of ' + data.total;
-    const cols = view === 'outliers'
-      ? ['Date', 'Merchant', 'Category', 'Account', 'Amount']
-      : ['Merchant', 'Categories', 'Count', 'Latest', 'Total'];
-    const hr = document.createElement('tr');
-    cols.forEach((c, idx) => {
-      const th = document.createElement('th');
-      th.textContent = c;
-      if (idx === cols.length - 1) th.className = 'num';
-      hr.appendChild(th);
-    });
-    thead.appendChild(hr);
-    items.forEach(item => {
-      const tr = document.createElement('tr');
-      const vals = view === 'outliers'
-        ? [
-            item.Date || '',
-            item.Merchant || '',
-            item.Category || '',
-            item.Account || '',
-            formatAmt(item.Amount)
-          ]
-        : [
-            item.merchant,
-            (item.categories || []).join(', '),
-            String(item.count),
-            item.latest_date || '',
-            formatAmt(item.total_amount)
-          ];
-      vals.forEach((v, idx) => {
-        const td = document.createElement('td');
-        td.textContent = v;
-        if (idx === vals.length - 1) td.className = 'num';
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
-    });
-  } catch (err) {
+  const res = await safeFetchJson(
+    '/api/' + view + '?' + params.toString(),
+    {},
+    msg => { if (myGen === explorerGen) meta.textContent = msg; }
+  );
+  if (myGen !== explorerGen) return;
+  if (!res.ok) {
     meta.textContent = 'Could not load explorer data.';
+    return;
   }
+  const data = res.data;
+  thead.textContent = '';
+  tbody.textContent = '';
+  if (!data.available) {
+    meta.textContent = 'No outlier report yet — run Rebuild report above.';
+    return;
+  }
+  const items = view === 'outliers' ? (data.rows || []) : (data.merchants || []);
+  meta.textContent = items.length
+    ? 'Showing ' + items.length + ' of ' + data.total
+    : 'No matching transactions.';
+  const cols = view === 'outliers'
+    ? ['Date', 'Merchant', 'Category', 'Account', 'Amount']
+    : ['Merchant', 'Categories', 'Count', 'Latest', 'Total'];
+  const numCols = view === 'outliers' ? new Set([4]) : new Set([2, 4]);
+  const hr = document.createElement('tr');
+  cols.forEach((c, idx) => {
+    const th = document.createElement('th');
+    th.textContent = c;
+    if (numCols.has(idx)) th.className = 'num';
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  items.forEach(item => {
+    const tr = document.createElement('tr');
+    const vals = view === 'outliers'
+      ? [
+          item.Date || '',
+          item.Merchant || '',
+          item.Category || '',
+          item.Account || '',
+          formatAmt(item.Amount)
+        ]
+      : [
+          item.merchant,
+          (item.categories || []).join(', '),
+          String(item.count),
+          item.latest_date || '',
+          formatAmt(item.total_amount)
+        ];
+    vals.forEach((v, idx) => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      if (numCols.has(idx)) td.className = 'num';
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
 }
 
 document.getElementById('explorer-view').addEventListener('change', loadExplorer);
-document.getElementById('explorer-search').addEventListener('input', loadExplorer);
+document.getElementById('explorer-search').addEventListener('input', () => {
+  if (searchDebounce) clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(loadExplorer, 250);
+});
 loadExplorer();
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_CONNECTIONS_TEMPLATE = """<!doctype html>
-<title>Plaid connections</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plaid Connections — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="csrf-token" content="{{ csrf_token }}">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
-  <div class="row-between">
-    <div>
-      <div class="eyebrow">Plaid Management</div>
+  <div class="page-header">
+    <div class="page-header-main">
       <h1>Manage Plaid connections</h1>
-    </div>
-    <div class="actions" style="margin-top:0">
-      <span class="pill">
-        {{ quota.used }} / {{ quota.standard_limit }} used ·
+      <p class="page-meta">
+        {{ quota.used }} / {{ quota.standard_limit }} used &middot;
         {{ quota.reserved }} reserved
-      </span>
+      </p>
+    </div>
+    <div>
       <a class="btn primary" href="/plaid/connect">Connect new bank</a>
     </div>
   </div>
-  <p class="lede">Disconnecting revokes Plaid access and frees an Item slot.
-  Existing Sheet transactions are retained unless you explicitly choose to
-  remove imported Plaid rows.</p>
+  <p class="lede">Disconnecting revokes Plaid access and frees a connection
+  slot. Existing Sheet transactions remain unless you choose to remove
+  imported Plaid rows.</p>
 
   <div id="result" class="banner muted" aria-live="polite" hidden></div>
 
@@ -2574,7 +2988,7 @@ _PLAID_CONNECTIONS_TEMPLATE = """<!doctype html>
 
   {% if not connections %}
     <section class="card">
-      <p class="muted">No Plaid connections stored.</p>
+      <p class="muted" style="margin:0">No Plaid connections stored.</p>
       <div class="actions">
         <a class="btn primary" href="/plaid/connect">
           Connect your first bank</a>
@@ -2583,40 +2997,36 @@ _PLAID_CONNECTIONS_TEMPLATE = """<!doctype html>
   {% endif %}
 
   {% for connection in connections %}
-    {% set pcls = 'err' if connection.last_error else
-      ('warn' if connection.status != 'active' else '') %}
     <section class="card">
       <div class="row-between">
-        <div>
+        <div class="list-row-title">
           <strong>
             {{ connection.institution_name or 'Connected Institution' }}
           </strong>
-          <span class="pill {{ pcls }}" style="margin-left:8px">
-            {{ connection.status }}
+          <span class="status-badge {{ connection.status_kind }}">
+            <span class="status-dot"></span>{{ connection.status_label }}
           </span>
         </div>
         {% if connection.last_sync_at %}
-          <span class="subtle">Last sync: {{ connection.last_sync_at }}</span>
+          <span class="subtle">Last sync
+            <span class="local-time" data-iso="{{ connection.last_sync_at }}">
+              {{ connection.last_sync_at|human_time }}</span>
+          </span>
         {% endif %}
       </div>
-      <ul class="accounts">
-        {% for account in connection.accounts %}<li>{{ account }}</li>
-        {% endfor %}
-      </ul>
-      {% if connection.last_error %}
-        <p class="danger">
-          {% if connection.last_error == 'account_access_required' %}
-            Plaid cannot access the linked accounts. Reconnect and select the
-            original accounts.
-          {% else %}
-            Last sync failed ({{ connection.last_error }}). Reconnect to
-            restore access.
-          {% endif %}
+      {% if connection.accounts %}
+        <ul class="accounts">
+          {% for account in connection.accounts %}<li>{{ account }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+      {% if connection.error_message %}
+        <p class="danger" style="margin:10px 0 0">{{ connection.error_message }}
         </p>
       {% endif %}
       {% if connection.status == 'merging' %}
-        <div class="notice">This Item stopped during initial merge. You can
-        safely retry the merge from the review page, or remove it if
+        <div class="notice">This connection stopped during initial merge. You
+        can safely retry the merge from the review page, or remove it if
         stalled.</div>
       {% endif %}
       <div class="actions">
@@ -2632,41 +3042,52 @@ _PLAID_CONNECTIONS_TEMPLATE = """<!doctype html>
         {% endif %}
       </div>
       {% if connection.can_remove %}
-        <label class="option" for="delete-{{ connection.id }}">
-          <input type="checkbox" id="delete-{{ connection.id }}"
-            {% if not connection.can_delete_rows %}disabled{% endif %}>
-          Also remove imported Plaid rows for these accounts
-          (legacy/manual rows stay).
-        </label>
-        {% if not connection.can_delete_rows %}
-          <p class="subtle">This connection predates item-level import
-          tracking, so its existing Sheet rows will be retained for safety.</p>
-        {% endif %}
-        <div class="actions">
-          <button class="danger-btn js-remove-connection"
-            data-item-id="{{ connection.id }}">
-            Disconnect and free Item slot
-          </button>
-        </div>
+        <details class="disclosure">
+          <summary>Disconnect this bank…</summary>
+          <div class="disclosure-body">
+            <label class="option" for="delete-{{ connection.id }}">
+              <input type="checkbox" id="delete-{{ connection.id }}"
+                {% if not connection.can_delete_rows %}disabled{% endif %}>
+              <span>Also remove imported Plaid rows for these accounts
+                (legacy and manual rows stay).</span>
+            </label>
+            {% if not connection.can_delete_rows %}
+              <p class="subtle">This connection predates item-level import
+              tracking, so its existing Sheet rows will be retained for
+              safety.</p>
+            {% endif %}
+            <div class="actions" style="margin-top:10px">
+              <button class="danger-btn js-remove-connection"
+                data-item-id="{{ connection.id }}">
+                Disconnect and free Item slot
+              </button>
+            </div>
+          </div>
+        </details>
       {% else %}
-        <p class="danger">This Item is actively merging right now and cannot
-        be removed yet.</p>
+        <p class="danger" style="margin:12px 0 0">This connection is actively
+        merging right now and cannot be removed yet.</p>
       {% endif %}
     </section>
   {% endfor %}
 
   <section class="card">
-    <h2>Maintenance: Repair a missed Toyota payment</h2>
-    <p class="muted">Checks the 90-day Plaid window for the known StarOne
-    Toyota ACH debit and adds only a missing matching payment. Existing rows
-    remain unchanged.</p>
-    <div class="actions">
-      <button class="secondary" id="btn-backfill-toyota">
-        Backfill missed Toyota payment</button>
-    </div>
+    <details class="disclosure" style="margin-top:0;padding-top:0;border-top:0">
+      <summary>Maintenance: Repair a missed Toyota payment</summary>
+      <div class="disclosure-body">
+        <p class="muted" style="margin:0 0 10px">Checks the 90-day Plaid window
+        for the known StarOne Toyota ACH debit and adds only a missing matching
+        payment. Existing rows remain unchanged.</p>
+        <button class="secondary" id="btn-backfill-toyota">
+          Backfill missed Toyota payment</button>
+      </div>
+    </details>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
+hydrateLocalTimes();
+
 const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
 const flowId = {{ flow_id|tojson }};
 const resultEl = document.getElementById('result');
@@ -2682,21 +3103,21 @@ const cancelBtn = document.getElementById('btn-cancel-link');
 if (cancelBtn) {
   cancelBtn.addEventListener('click', async () => {
     cancelBtn.disabled = true;
-    try {
-      const r = await fetch('/plaid/link/cancel', {
+    const res = await safeFetchJson(
+      '/plaid/link/cancel',
+      {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken
         },
         body: JSON.stringify({flow_id: flowId})
-      });
-      if (r.ok) { location.reload(); return; }
-      const p = await r.json();
-      showResult(p.error || 'Could not cancel connection.', 'err');
-    } finally {
-      cancelBtn.disabled = false;
-    }
+      },
+      msg => showResult(msg, 'muted')
+    );
+    if (res.ok) { location.reload(); return; }
+    showResult(res.data.error || 'Could not cancel connection.', 'err');
+    cancelBtn.disabled = false;
   });
 }
 
@@ -2711,25 +3132,26 @@ for (const btn of document.querySelectorAll('.js-remove-connection')) {
     if (!confirm('Disconnect this Plaid connection?' + detail)) return;
     btn.disabled = true;
     showResult('Disconnecting Plaid connection…', 'muted');
-    try {
-      const path = '/plaid/connections/' + encodeURIComponent(id) + '/remove';
-      const r = await fetch(path + window.location.search, {
+    const path = '/plaid/connections/' + encodeURIComponent(id) + '/remove';
+    const res = await safeFetchJson(
+      path + window.location.search,
+      {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken
         },
         body: JSON.stringify({remove_transactions: removeRows})
-      });
-      const p = await r.json();
-      const msg = p.message || p.error || 'Could not disconnect.';
-      showResult(msg, r.ok ? 'ok' : 'err');
-      if (r.ok) location.reload();
-    } catch (err) {
-      showResult('Network error while disconnecting.', 'err');
-    } finally {
-      btn.disabled = false;
-    }
+      },
+      msg => showResult(msg, 'muted')
+    );
+    const msg = res.data.message || res.data.error
+      || (res.networkError
+        ? 'Network error while disconnecting.'
+        : 'Could not disconnect.');
+    showResult(msg, res.ok ? 'ok' : 'err');
+    if (res.ok) { location.reload(); return; }
+    btn.disabled = false;
   });
 }
 
@@ -2738,34 +3160,39 @@ if (backfillBtn) {
   backfillBtn.addEventListener('click', async () => {
     backfillBtn.disabled = true;
     showResult('Checking 90-day Plaid window for Toyota payment…', 'muted');
-    try {
-      const url = '/plaid/backfill/toyota' + window.location.search;
-      const r = await fetch(url, {
-        method: 'POST',
-        headers: {'X-CSRF-Token': csrfToken}
-      });
-      const p = await r.json();
-      const msg = p.message || p.error || 'Could not backfill.';
-      showResult(msg, r.ok ? 'ok' : 'err');
-    } catch (err) {
-      showResult('Network error during backfill.', 'err');
-    } finally {
-      backfillBtn.disabled = false;
-    }
+    const url = '/plaid/backfill/toyota' + window.location.search;
+    const res = await safeFetchJson(
+      url,
+      { method: 'POST', headers: {'X-CSRF-Token': csrfToken} },
+      msg => showResult(msg, 'muted')
+    );
+    const msg = res.data.message || res.data.error
+      || (res.networkError
+        ? 'Network error during backfill.'
+        : 'Could not backfill.');
+    showResult(msg, res.ok ? 'ok' : 'err');
+    backfillBtn.disabled = false;
   });
 }
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_CONNECT_CONFLICT_TEMPLATE = """<!doctype html>
-<title>Plaid connection action required</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Action Required — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
   <section class="card">
-    <div class="eyebrow">Plaid Connection</div>
     <h1>Action required before connecting</h1>
     <p class="lede">{{ error }}</p>
     <div id="status" class="banner muted" aria-live="polite" hidden></div>
@@ -2784,42 +3211,53 @@ _PLAID_CONNECT_CONFLICT_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
 const cancelBtn = document.getElementById('btn-cancel');
 if (cancelBtn) {
   cancelBtn.addEventListener('click', async () => {
     cancelBtn.disabled = true;
-    const r = await fetch('/plaid/link/cancel', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
-    });
-    if (r.ok) { location.href = '/plaid/connect'; return; }
     const s = document.getElementById('status');
+    const res = await safeFetchJson(
+      '/plaid/link/cancel',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
+      },
+      msg => { s.hidden = false; s.textContent = msg; }
+    );
+    if (res.ok) { location.href = '/plaid/connect'; return; }
     s.hidden = false;
-    s.textContent = 'Could not cancel open flow.';
+    s.className = 'banner err';
+    s.textContent = res.data.error || 'Could not cancel open flow.';
     cancelBtn.disabled = false;
   });
 }
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_CONNECT_TEMPLATE = """<!doctype html>
-<title>Connect account</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Connect Bank — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
 <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
   <section class="card">
-    <div class="eyebrow">Plaid Link</div>
     <h1>Connect a financial institution</h1>
-    <p class="lede">Slot usage: {{ quota.used }} / {{ quota.standard_limit }}
+    <p class="lede">Using {{ quota.used }} of {{ quota.standard_limit }}
     standard slots ({{ quota.reserved }} reserved). Initial imports are staged
-    for review before writing to Sheets.</p>
-    <div id="status" class="banner muted" aria-live="polite">
-      Ready to launch Plaid Link.
-    </div>
+    for review before writing to Google Sheets.</p>
+    <div id="status" class="banner muted" aria-live="polite" hidden></div>
     <div class="actions" id="actions">
       <button class="primary" id="connect">Connect Plaid account</button>
       <a class="btn secondary" href="/plaid/connections">Manage connections</a>
@@ -2827,18 +3265,25 @@ _PLAID_CONNECT_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
 const statusEl = document.getElementById('status');
 const connectBtn = document.getElementById('connect');
 const actionsEl = document.getElementById('actions');
 
+function setStatus(msg, cls) {
+  statusEl.hidden = false;
+  statusEl.className = 'banner ' + (cls || 'muted');
+  statusEl.textContent = msg;
+}
+
 async function exchange(public_token, metadata) {
   connectBtn.disabled = true;
-  statusEl.className = 'banner muted';
-  statusEl.textContent = 'Saving connection and preparing review…';
+  setStatus('Saving connection and preparing review…', 'muted');
   const inst = (metadata && metadata.institution && metadata.institution.name)
     || '';
-  try {
-    const response = await fetch('/plaid/exchange', {
+  const res = await safeFetchJson(
+    '/plaid/exchange',
+    {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -2846,25 +3291,23 @@ async function exchange(public_token, metadata) {
         institution_name: inst,
         flow_id: {{ flow_id|tojson }}
       })
-    });
-    const result = await response.json();
-    statusEl.className = 'banner ' + (response.ok ? 'ok' : 'err');
-    statusEl.textContent = response.ok
+    },
+    msg => setStatus(msg, 'muted')
+  );
+  setStatus(
+    res.ok
       ? 'Connected. Review accounts and staged transactions before approving.'
-      : (result.error || 'Could not connect.');
-    if (response.ok) {
-      const review = document.createElement('a');
-      review.className = 'btn primary';
-      review.href = (result.review_url || '/plaid/review')
-        + window.location.search;
-      review.textContent = 'Review staged import';
-      actionsEl.insertBefore(review, actionsEl.firstChild);
-    } else {
-      connectBtn.disabled = false;
-    }
-  } catch (err) {
-    statusEl.className = 'banner err';
-    statusEl.textContent = 'Network error while staging connection.';
+      : (res.data.error || 'Could not connect.'),
+    res.ok ? 'ok' : 'err'
+  );
+  if (res.ok) {
+    const review = document.createElement('a');
+    review.className = 'btn primary';
+    review.href = (res.data.review_url || '/plaid/review')
+      + window.location.search;
+    review.textContent = 'Review staged import';
+    actionsEl.insertBefore(review, actionsEl.firstChild);
+  } else {
     connectBtn.disabled = false;
   }
 }
@@ -2874,35 +3317,43 @@ const handler = Plaid.create({
   receivedRedirectUri: {{ redirect_uri|tojson }},
   onSuccess: exchange,
   onExit: async err => {
-    await fetch('/plaid/link/cancel', {
+    await safeFetchJson('/plaid/link/cancel', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
     });
-    statusEl.className = 'banner muted';
-    statusEl.textContent = err ? 'Link was not completed.' : 'Link cancelled.';
+    setStatus(err ? 'Link was not completed.' : 'Link cancelled.', 'muted');
   }
 });
 connectBtn.addEventListener('click', () => handler.open());
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_REVIEW_TEMPLATE = """<!doctype html>
-<title>Plaid import review</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Review Import — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="csrf-token" content="{{ csrf_token }}">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
-  <div class="eyebrow">
-    Plaid · staged import{% if institution_name %} · {{ institution_name }}
-    {% endif %}
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1>Review import{% if institution_name %} from {{ institution_name }}
+        {% endif %}</h1>
+      <p class="lede" style="margin-bottom:0">This 90-day import is staged only.
+      Saving account choices recalculates the preview; approving is the only
+      action that writes rows to Google Sheets.</p>
+    </div>
   </div>
-  <h1>Review with confidence.</h1>
-  <p class="lede">This 90-day import is staged only. Saving account choices
-  updates the reconciliation; approval is the only action that writes new
-  transaction rows.</p>
 
   {% if item_status == 'merging' %}
     <div class="notice">
@@ -2911,36 +3362,45 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
     </div>
   {% endif %}
 
-  <section class="metrics">
-    <div class="metric">
-      <b>{{ review.matched_overlap }}</b><span>already in Sheet</span>
+  <section class="ledger-strip" aria-label="Import summary">
+    <div class="ledger-cell">
+      <b>{{ review.matched_overlap }}</b><span>Already in Sheet</span>
     </div>
-    <div class="metric">
-      <b>{{ review.plaid_only_candidates }}</b><span>new candidates</span>
+    <div class="ledger-cell">
+      <b>{{ review.plaid_only_candidates }}</b><span>New candidates</span>
     </div>
-    <div class="metric">
-      <b>{{ review.ambiguous_matches }}</b><span>ambiguous matches</span>
+    <div class="ledger-cell">
+      <b>{{ review.ambiguous_matches }}</b><span>Ambiguous matches</span>
     </div>
-    <div class="metric">
-      <b>{{ review.account_mapping_gaps }}</b><span>mapping gaps</span>
+    <div class="ledger-cell">
+      <b>{{ review.account_mapping_gaps }}</b><span>Mapping gaps</span>
     </div>
   </section>
 
   <section class="card">
     <h2>Pre-merge safety summary</h2>
     <p class="lede">
-      {{ safety.candidate_debit_count }} debit purchase(s), totaling
-      {{ safety.candidate_debit_total|currency }}, are ready to add.
-      {{ safety.candidate_credit_count }} credit/refund row(s), totaling
-      {{ safety.candidate_credit_total|currency }}, remain after filtering.
+      {{ safety.candidate_debit_count }} debit
+      {{ 'purchase' if safety.candidate_debit_count == 1 else 'purchases' }},
+      totaling
+      <span class="tabular">{{ safety.candidate_debit_total|currency }}</span>,
+      {{ 'is' if safety.candidate_debit_count == 1 else 'are' }} ready to add.
+      {{ safety.candidate_credit_count }}
+      {{ 'credit or refund' if safety.candidate_credit_count == 1
+         else 'credits and refunds' }}, totaling
+      <span class="tabular">{{ safety.candidate_credit_total|currency }}</span>,
+      {{ 'remains' if safety.candidate_credit_count == 1 else 'remain' }} after
+      filtering.
     </p>
     {% if excluded_total %}
-      <p class="notice">{{ excluded_total }} staged row(s) were excluded by
-      the spending rules and will not be written.</p>
+      {% set excl_verb = 'staged row was' if excluded_total == 1
+         else 'staged rows were' %}
+      <p class="notice">{{ excluded_total }} {{ excl_verb }} excluded by
+      spending rules and will not be written.</p>
     {% endif %}
     {% if safety.duplicate_mappings %}
       <p class="notice">Approval is blocked: these account names are already
-      connected by another active Plaid Item:
+      connected by another active Plaid connection:
       {{ safety.duplicate_mappings|join(", ") }}. Deselect the duplicate
       account before approving.</p>
     {% endif %}
@@ -2959,8 +3419,10 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
         <tbody>
           {% for row in candidates %}
             <tr>
-              <td>{{ row.date }}</td><td>{{ row.merchant }}</td>
-              <td>{{ row.category }}</td><td>{{ row.account }}</td>
+              <td class="tabular">{{ row.date }}</td>
+              <td>{{ row.merchant }}</td>
+              <td>{{ row.category }}</td>
+              <td>{{ row.account }}</td>
               <td class="num">{{ row.amount|currency }}</td>
             </tr>
           {% endfor %}
@@ -2978,8 +3440,10 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
         <tbody>
           {% for row in overlaps %}
             <tr>
-              <td>{{ row.date }}</td><td>{{ row.merchant }}</td>
-              <td>{{ row.category }}</td><td>{{ row.account }}</td>
+              <td class="tabular">{{ row.date }}</td>
+              <td>{{ row.merchant }}</td>
+              <td>{{ row.category }}</td>
+              <td>{{ row.account }}</td>
               <td class="num">{{ row.amount|currency }}</td>
             </tr>
           {% endfor %}
@@ -2997,8 +3461,10 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
         <tbody>
           {% for row in excluded %}
             <tr>
-              <td>{{ row.date }}</td><td>{{ row.merchant }}</td>
-              <td>{{ row.category }}</td><td>{{ row.reason }}</td>
+              <td class="tabular">{{ row.date }}</td>
+              <td>{{ row.merchant }}</td>
+              <td>{{ row.category }}</td>
+              <td>{{ row.reason }}</td>
               <td class="num">{{ row.amount|currency }}</td>
             </tr>
           {% endfor %}
@@ -3011,8 +3477,8 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Choose accounts and canonical names</h2>
-    <p class="lede">Choose an existing Sheet label from the menu, or use a new
+    <h2>Choose accounts and Sheet names</h2>
+    <p class="lede">Pick an existing Sheet account label, or enter a new
     one.</p>
     {% for account in accounts %}
       <div class="account">
@@ -3025,9 +3491,11 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
             {{ account.plaid_name }}
           </label>
           <div class="subtle">
-            {% if account.mask %}Ending in {{ account.mask }} · {% endif %}
+            {% if account.mask %}Ending in {{ account.mask }} &middot;
+            {% endif %}
             {{ account.type|title }}
-            {% if account.subtype %} · {{ account.subtype|title }}{% endif %}
+            {% if account.subtype %} &middot; {{ account.subtype|title }}
+            {% endif %}
           </div>
         </div>
         <div class="field">
@@ -3068,7 +3536,7 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Ready to merge?</h2>
+    <h2>Approve merge</h2>
     <div class="notice">Approve only after confirming the selected accounts and
     candidate count. This appends only non-overlapping Plaid
     transactions.</div>
@@ -3084,14 +3552,18 @@ _PLAID_REVIEW_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
 const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
 const approvalBlocked = {{ safety.approval_blocked|tojson }};
 const resultEl = document.getElementById('result');
 const dirtyHint = document.getElementById('dirty-hint');
 const approveBtn = document.getElementById('approve');
 const saveBtn = document.getElementById('selection');
+const APPROVAL_POLL_MAX_MS = 10 * 60 * 1000;
+const APPROVAL_POLL_MAX_ERRORS = 5;
 let isDirty = false;
-let approvalPoll = null;
+let approvalPollTimer = null;
+let approvalPollGen = 0;
 
 function setResult(msg, cls) {
   resultEl.hidden = false;
@@ -3139,9 +3611,10 @@ if (saveBtn) {
   saveBtn.addEventListener('click', async () => {
     saveBtn.disabled = true;
     setResult('Saving account choices and recalculating…', 'muted');
-    try {
-      const url = '/plaid/selection/{{ item_id }}' + window.location.search;
-      const r = await fetch(url, {
+    const url = '/plaid/selection/{{ item_id }}' + window.location.search;
+    const res = await safeFetchJson(
+      url,
+      {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3151,54 +3624,116 @@ if (saveBtn) {
           account_ids: selected(),
           account_mappings: mappings()
         })
-      });
-      const p = await r.json();
-      setResult(p.message || p.error || 'Could not save.', r.ok ? 'ok' : 'err');
-      if (r.ok) { location.reload(); return; }
-    } catch (err) {
-      setResult('Network error while saving choices.', 'err');
-    } finally {
-      saveBtn.disabled = false;
-    }
+      },
+      msg => setResult(msg, 'muted')
+    );
+    const msg = res.data.message || res.data.error
+      || (res.networkError
+        ? 'Network error while saving choices.'
+        : 'Could not save.');
+    setResult(msg, res.ok ? 'ok' : 'err');
+    if (res.ok) { location.reload(); return; }
+    saveBtn.disabled = false;
   });
 }
 
 function stopApprovalPoll() {
-  if (approvalPoll) { clearInterval(approvalPoll); approvalPoll = null; }
+  approvalPollGen += 1;
+  if (approvalPollTimer) {
+    clearTimeout(approvalPollTimer);
+    approvalPollTimer = null;
+  }
 }
 
 const approvalStatusUrl = '/plaid/approve/{{ item_id }}/status';
-async function checkApprovalStatus() {
-  try {
-    const r = await fetch(approvalStatusUrl + window.location.search);
-    if (!r.ok) {
-      if (r.status === 403 || r.status === 404) stopApprovalPoll();
+function startApprovalPoll() {
+  stopApprovalPoll();
+  const myGen = approvalPollGen;
+  const deadline = Date.now() + APPROVAL_POLL_MAX_MS;
+  let errors = 0;
+
+  async function tick() {
+    if (myGen !== approvalPollGen) return;
+    if (Date.now() > deadline) {
+      stopApprovalPoll();
+      approveBtn.disabled = false;
+      setResult(
+        'Stopped checking merge status after 10 minutes. Refresh to verify.',
+        'muted'
+      );
       return;
     }
-    const p = await r.json();
-    if (p.state === 'active') {
-      stopApprovalPoll();
-      approveBtn.disabled = true;
-      setResult(
-        'Merged successfully. You may return to Connections or Dashboard.',
-        'ok'
-      );
+    try {
+      const r = await fetch(approvalStatusUrl + window.location.search);
+      if (r.status === 403 || r.status === 404) {
+        stopApprovalPoll();
+        return;
+      }
+      const p = await parseJsonSafe(r);
+      if (myGen !== approvalPollGen) return;
+      if (r.status === 502 || r.status === 503 || r.status === 504 || !p) {
+        throw new Error('waking');
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      errors = 0;
+      if (p.state === 'active') {
+        stopApprovalPoll();
+        approveBtn.disabled = true;
+        setResult(
+          'Merged successfully. You may return to Connections or Dashboard.',
+          'ok'
+        );
+        return;
+      }
+      if (p.state !== 'merging') {
+        stopApprovalPoll();
+        approveBtn.disabled = false;
+        setResult(
+          'Merge did not finish. You can safely retry below.',
+          'err'
+        );
+        return;
+      }
+      approvalPollTimer = setTimeout(tick, 5000);
+    } catch (err) {
+      errors += 1;
+      if (errors >= APPROVAL_POLL_MAX_ERRORS) {
+        stopApprovalPoll();
+        approveBtn.disabled = false;
+        setResult(
+          'Lost contact checking merge status. Refresh before retrying.',
+          'err'
+        );
+        return;
+      }
+      if (err.message === 'waking') {
+        setResult('Still waking server, checking merge status…', 'muted');
+      }
+      approvalPollTimer = setTimeout(tick, 5000 * errors);
     }
-  } catch (err) {}
+  }
+  approvalPollTimer = setTimeout(tick, 5000);
 }
 
 approveBtn.addEventListener('click', async () => {
   if (isDirty || approvalBlocked) return;
   approveBtn.disabled = true;
   setResult('Merging safely into Google Sheets…', 'muted');
-  approvalPoll = setInterval(checkApprovalStatus, 5000);
+  startApprovalPoll();
   try {
     const url = '/plaid/approve/{{ item_id }}' + window.location.search;
     const r = await fetch(url, {
       method: 'POST',
       headers: {'X-CSRF-Token': csrfToken}
     });
-    const p = await r.json();
+    const p = await parseJsonSafe(r);
+    if (p === null) {
+      setResult(
+        'Connection interrupted. Checking merge status…',
+        'muted'
+      );
+      return;
+    }
     stopApprovalPoll();
     const msg = p.message || p.error || 'Could not approve.';
     setResult(msg, r.ok ? 'ok' : 'err');
@@ -3211,19 +3746,28 @@ approveBtn.addEventListener('click', async () => {
   }
 });
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_REAUTH_TEMPLATE = """<!doctype html>
-<title>Reconnect Plaid account</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reconnect Bank — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
 <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
   <section class="card">
-    <div class="eyebrow">Plaid Reauthentication</div>
     <h1>Reconnect bank access</h1>
+    <p class="lede">Sign in through Plaid to restore access to your existing
+    accounts without changing your history.</p>
     <div id="status" class="banner muted" aria-live="polite">
       Launching Plaid Link…
     </div>
@@ -3234,23 +3778,27 @@ _PLAID_REAUTH_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
 const statusEl = document.getElementById('status');
 Plaid.create({
   token: {{ token|tojson }},
   onSuccess: async () => {
     statusEl.textContent = 'Verifying restored account access…';
-    const response = await fetch('/plaid/reauth/complete', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
-    });
-    const result = await response.json();
-    statusEl.className = 'banner ' + (response.ok ? 'ok' : 'err');
+    const res = await safeFetchJson(
+      '/plaid/reauth/complete',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
+      },
+      msg => { statusEl.textContent = msg; }
+    );
+    statusEl.className = 'banner ' + (res.ok ? 'ok' : 'err');
     statusEl.textContent =
-      result.message || result.error || 'Could not reconnect.';
+      res.data.message || res.data.error || 'Could not reconnect.';
   },
-  onExit: async err => {
-    await fetch('/plaid/link/cancel', {
+  onExit: async () => {
+    await safeFetchJson('/plaid/link/cancel', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
@@ -3260,18 +3808,25 @@ Plaid.create({
   }
 }).open();
 </script>
+</body>
+</html>
 """
 
 
 _PLAID_OAUTH_REDIRECT_TEMPLATE = """<!doctype html>
-<title>Resuming Plaid authentication</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Resuming Authentication — My Transactions</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{{ favicon_tag|safe }}
 <style>{{ shared_css|safe }}</style>
 <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
 {{ nav_html|safe }}
 <main>
   <section class="card">
-    <div class="eyebrow">Plaid OAuth</div>
     <h1>Resuming bank authentication…</h1>
     <div id="status" class="banner muted" aria-live="polite">
       Completing bank sign-in…
@@ -3283,6 +3838,7 @@ _PLAID_OAUTH_REDIRECT_TEMPLATE = """<!doctype html>
   </section>
 </main>
 <script>
+{{ shared_js|safe }}
 const statusEl = document.getElementById('status');
 const actionsEl = document.getElementById('actions');
 const isReauth = {{ is_reauth|tojson }};
@@ -3293,25 +3849,55 @@ async function exchange(public_token, metadata) {
     : 'Staging initial import…';
   const inst = (metadata && metadata.institution && metadata.institution.name)
     || '';
-  const response = await fetch({{ completion_path|tojson }}, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      public_token,
-      institution_name: inst,
-      flow_id: {{ flow_id|tojson }}
-    })
+  const body = JSON.stringify({
+    public_token,
+    institution_name: inst,
+    flow_id: {{ flow_id|tojson }}
   });
-  const result = await response.json();
-  statusEl.className = 'banner ' + (response.ok ? 'ok' : 'err');
+  let response = null;
+  let result = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      response = await fetch({{ completion_path|tojson }}, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body
+      });
+      result = await parseJsonSafe(response);
+      const transient =
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504;
+      if (transient && result === null && attempt < 2) {
+        statusEl.textContent = attempt === 0
+          ? 'Waking server…'
+          : 'Still waking server, retrying…';
+        await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (attempt < 2) {
+        statusEl.textContent = 'Waking server…';
+        await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+        continue;
+      }
+      statusEl.className = 'banner err';
+      statusEl.textContent = 'Network error while completing connection.';
+      return;
+    }
+  }
+  const ok = Boolean(response && response.ok && result !== null);
+  const payload = result || {};
+  statusEl.className = 'banner ' + (ok ? 'ok' : 'err');
   statusEl.textContent =
-    result.message || result.error || 'Could not complete connection.';
-  if (response.ok) {
+    payload.message || payload.error || 'Could not complete connection.';
+  if (ok) {
     const nextLink = document.createElement('a');
     nextLink.className = 'btn primary';
     nextLink.href = isReauth
       ? '/plaid/connections'
-      : (result.review_url || '/plaid/review');
+      : (payload.review_url || '/plaid/review');
     nextLink.textContent = isReauth
       ? 'Return to Plaid Connections'
       : 'Review staged import';
@@ -3324,7 +3910,7 @@ Plaid.create({
   receivedRedirectUri: window.location.href,
   onSuccess: exchange,
   onExit: async () => {
-    await fetch('/plaid/link/cancel', {
+    await safeFetchJson('/plaid/link/cancel', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({flow_id: {{ flow_id|tojson }}})
@@ -3334,4 +3920,6 @@ Plaid.create({
   }
 }).open();
 </script>
+</body>
+</html>
 """

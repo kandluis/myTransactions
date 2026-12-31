@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gzip
 import logging
 import os
+import shutil
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REPORT_DIR = Path(os.getenv("REPORT_OUTPUT_DIR", "/data/reports"))
 SPEND_REPORT_FILENAME = "spend_profile.html"
+SPEND_REPORT_GZ_FILENAME = f"{SPEND_REPORT_FILENAME}.gz"
 OUTLIER_REPORT_FILENAME = "outliers.csv"
 STATUS_RANGE_START = "F1"
 STATUS_URL_VALUE_CELLS = ("F1", "F2")
@@ -40,6 +44,44 @@ def _log(job_id: Optional[str], message: str, *args: object) -> None:
 
 def _elapsed(start: float) -> str:
     return f"{time.perf_counter() - start:.2f}s"
+
+
+def _write_gzip_sidecar(
+    source_path: Path,
+    *,
+    compresslevel: int = 6,
+    job_id: Optional[str] = None,
+) -> Optional[Path]:
+    """Atomically write a pre-compressed .gz sidecar next to source_path."""
+    if not source_path.exists():
+        return None
+    gz_start = time.perf_counter()
+    gz_path = source_path.with_name(f"{source_path.name}.gz")
+    fd, tmp_name = tempfile.mkstemp(dir=str(source_path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as raw_handle:
+            with gzip.GzipFile(
+                filename="",
+                mode="wb",
+                compresslevel=compresslevel,
+                fileobj=raw_handle,
+                mtime=0,
+            ) as gz_handle:
+                with source_path.open("rb") as src_handle:
+                    shutil.copyfileobj(src_handle, gz_handle, length=65536)
+        os.replace(tmp_name, gz_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    _log(
+        job_id,
+        "Wrote gzip sidecar %s (%d bytes) in %s",
+        gz_path,
+        gz_path.stat().st_size,
+        _elapsed(gz_start),
+    )
+    return gz_path
 
 
 @dataclass(frozen=True)
@@ -244,6 +286,7 @@ def generate_report_files(
     _log(
         job_id, "Wrote spend chart HTML to %s in %s", report_path, _elapsed(chart_start)
     )
+    _write_gzip_sidecar(report_path, job_id=job_id)
     outlier_write_start = time.perf_counter()
     generate_spend_charts.write_outlier_report(outlier_report, outlier_path)
     _log(

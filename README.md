@@ -193,7 +193,7 @@ default:
 pipenv run python scripts/generate_spend_charts.py
 ```
 
-By default, the chart keeps the top 10 categories and groups the rest as
+By default, the chart keeps the top 13 categories and groups the rest as
 `Other` so hover labels stay usable. You can also pass another CSV path and tune
 the rolling-average window or category display:
 
@@ -256,7 +256,7 @@ Useful flags:
 - `--exclude-category`: omit a category; repeat the flag for multiple
   categories.
 - `--top-n-categories`: keep the largest categories and group the rest as
-  `Other`; defaults to `10`.
+  `Other`; defaults to `13`.
 - `--cap-daily-spend`: override the automatic cap for displayed daily category
   spend before rolling averages, without changing raw spend values.
 - `--no-auto-cap`: disable the automatic visual cap.

@@ -581,7 +581,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-04",
                         "Merchant": "Din Tai Fung",
                         "Amount": -37.00,
-                        "Category": "Restaurants",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426710,
                         "Description": "Din Tai Fung",
@@ -590,7 +590,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-05",
                         "Merchant": "Typhoon Streets Asia",
                         "Amount": -2.00,
-                        "Category": "Restaurants",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426669,
                         "Description": "Typhoon Streets Asia",
@@ -599,7 +599,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-05",
                         "Merchant": "Typhoon Streets Asia",
                         "Amount": -8.40,
-                        "Category": "Restaurants",
+                        "Category": "Food/Dining Restaurants",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426720,
                         "Description": "Typhoon Streets Asia",
@@ -635,7 +635,7 @@ def test_retrieve_accounts_txns_old_and_new_cleanup(
                         "Date": "2015-10-20",
                         "Merchant": "Campus Services",
                         "Amount": -3.95,
-                        "Category": "Music",
+                        "Category": "Entertainment",
                         "Account": "Citi Dividend Miles",
                         "ID": 799426671,
                         "Description": "Campus Services",
@@ -1409,3 +1409,94 @@ def test_log_categorization_audit_reports_counts(caplog) -> None:
         "ignored": 4,
     }
     assert "uncategorized=1 services_other=1 ignored=4" in caplog.text
+
+
+def test_real_config_consolidates_legacy_categories_and_fixes_merchants() -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2023-05-01",
+                "Merchant": "Local Bistro",
+                "Amount": -40.0,
+                "Category": "Restaurants",
+                "Account": "Card",
+                "ID": "legacy:1",
+                "Description": "Local Bistro",
+            },
+            {
+                "Date": "2023-05-02",
+                "Merchant": "Union Cupertino",
+                "Amount": -55.0,
+                "Category": "Gas Fuel",
+                "Account": "Card",
+                "ID": "legacy:2",
+                "Description": "Union Cupertino",
+            },
+            {
+                "Date": "2024-07-16",
+                "Merchant": "Alpdidi Taxi Shanghai",
+                "Amount": -12.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "legacy:3",
+                "Description": "Alpdidi Taxi Shanghai",
+            },
+            {
+                "Date": "2025-05-31",
+                "Merchant": "Best Buy",
+                "Amount": -21.89,
+                "Category": "Electronics",
+                "Account": "Card",
+                "ID": "legacy:4",
+                "Description": "Best Buy",
+            },
+            {
+                "Date": "2022-01-22",
+                "Merchant": "Blueapron",
+                "Amount": -62.10,
+                "Category": "Uncategorized",
+                "Account": "Card",
+                "ID": "legacy:5",
+                "Description": "Blueapron Order City",
+            },
+            {
+                "Date": "2021-11-27",
+                "Merchant": "Kirin Court Chinese Ric",
+                "Amount": -180.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "legacy:6",
+                "Description": "Kirin Court Chinese Richardson Tx",
+            },
+            {
+                "Date": "2019-05-16",
+                "Merchant": "Wealthfront Inc Edi Pym",
+                "Amount": -500.0,
+                "Category": "Auto Insurance",
+                "Account": "Ally Luis Personal Checking",
+                "ID": "legacy:7",
+                "Description": "Wealthfront Inc Edi Pym",
+            },
+            {
+                "Date": "2016-04-25",
+                "Merchant": "Citirds",
+                "Amount": -600.0,
+                "Category": "Gift",
+                "Account": "Ally Luis Personal Checking",
+                "ID": "legacy:8",
+                "Description": "Citi Cards",
+            },
+        ]
+    )
+
+    cleaned = remote._cleanTxns(remote.ApplyCategoryRules(txns))
+    by_id = cleaned.set_index("ID")
+
+    assert by_id.loc["legacy:1", "Category"] == "Food/Dining Restaurants"
+    assert by_id.loc["legacy:2", "Category"] == "Transportation"
+    assert by_id.loc["legacy:3", "Category"] == "Transportation"
+    assert by_id.loc["legacy:4", "Category"] == "Shopping"
+    assert by_id.loc["legacy:5", "Category"] == "Meal Delivery"
+    assert by_id.loc["legacy:6", "Category"] == "Food/Dining Restaurants"
+    assert "legacy:7" not in by_id.index
+    assert "legacy:8" not in by_id.index

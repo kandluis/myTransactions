@@ -73,6 +73,7 @@ IGNORED_MERCHANTS:
   - "Check"
   - "Citi Autopay Payment We"
   - "Citi Autopay Web"
+  - "Citirds"
   - "City Of Greensboro"
   - "City Of Nacogdoc"
   - "Fairway Independent Mortgage Corp"
@@ -101,6 +102,7 @@ IGNORED_MERCHANTS:
   - "Usforex"
   - "Wealthfront Edi Pymnts"
   - "Wealthfront Inc"
+  - "Wealthfront Inc Edi Pym"
 IGNORED_MERCHANT_PREFIXES:
   # These are card-payment credits or incoming account deposits rather than
   # spending. Refunds such as Amazon credits are intentionally not included.
@@ -667,9 +669,78 @@ CATEGORY_MAP:
   "Other": "Services/Other"
   "Personalcare": "Services/Other"
   "Rentandutilities": "Utilities"
-  # Legacy Empower category variants
+  # Legacy Mint/Empower category variants consolidated into the 13 canonical categories
+  "Advertising": "Services/Other"
+  "Air Travel": "Travel"
+  "Alcohol Bars": "Food/Dining Restaurants"
+  "Amusement": "Entertainment"
+  "Arts": "Entertainment"
+  "Auto Insurance": "Transportation"
+  "Auto Transport": "Transportation"
+  "Automotive Expenses": "Transportation"
+  "Babysitter Daycare": "Services/Other"
+  "Bank Fee": "Financial Fees"
+  "Bonus": "Services/Other"
+  "Books": "Shopping"
+  "Books Supplies": "Education"
+  "Business Services": "Services/Other"
+  "Cable/Satellite Services": "Utilities"
+  "Cash Atm": "Services/Other"
+  "Charitable Giving": "Services/Other"
+  "Charity": "Services/Other"
+  "Clothing": "Shopping"
+  "Clothing/Shoes": "Shopping"
+  "Coffee Shops": "Food/Dining Coffee/Cafes"
+  "Dentist": "Healthcare"
+  "Doctor": "Healthcare"
+  "Electronics": "Shopping"
+  "Electronics Software": "Shopping"
+  "Eyecare": "Healthcare"
+  "Fast Food": "Food/Dining Restaurants"
+  "Fees Charges": "Financial Fees"
+  "Financial Advisor": "Financial Fees"
+  "Food Delivery": "Food/Dining Restaurants"
+  "Food Dining": "Food/Dining Restaurants"
+  "Furnishings": "Shopping"
+  "Gas Fuel": "Transportation"
+  "Gasoline/Fuel": "Transportation"
   "General Merchandise": "Shopping"
+  "Gift": "Shopping"
+  "Gym": "Services/Other"
+  "Hair": "Services/Other"
+  "Health Fitness": "Healthcare"
+  "Healthcare/Medical": "Healthcare"
+  "Home Improvement": "Shopping"
+  "Home Maintenance": "Services/Other"
+  "Home Services": "Services/Other"
+  "Home Supplies": "Shopping"
+  "Hotel": "Travel"
+  "Internet": "Utilities"
+  "Kids Activities": "Entertainment"
+  "Late Fee": "Financial Fees"
+  "Legal": "Services/Other"
+  "Mobile Phone": "Utilities"
+  "Movies Dvds": "Entertainment"
+  "Music": "Entertainment"
+  "Newspapers Magazines": "Entertainment"
+  "Online Services": "Services/Other"
+  "Other Expenses": "Services/Other"
+  "Parking": "Transportation"
+  "Personal Care": "Services/Other"
+  "Pharmacy": "Healthcare"
+  "Public Transportation": "Transportation"
+  "Rental Car Taxi": "Travel"
+  "Restaurants": "Food/Dining Restaurants"
   "Restaurants/Dining": "Food/Dining Restaurants"
+  "Service Charges/Fees": "Financial Fees"
+  "Service Fee": "Financial Fees"
+  "Service Parts": "Transportation"
+  "Shipping": "Services/Other"
+  "Spa Massage": "Services/Other"
+  "Sports": "Entertainment"
+  "Television": "Entertainment"
+  "Toys": "Shopping"
+  "Vacation": "Travel"
 EXACT_MERCHANT_TO_CATEGORY_MAP:
   Aa Gas And Food Mart: Transportation
   Aaa: "Services/Other"
@@ -690,6 +761,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Aria Gas And Market Cupertino: Transportation
   Artesanias Juarez: Shopping
   Avas Downtowmountain View: Groceries
+  Batobus Web X Paris: Transportation
   Bb Lanes: Entertainment
   Blueberry Pediatrics Blueberrypedi: Healthcare
   Bolt Operatiotallinn Es: Transportation
@@ -728,10 +800,12 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Fee Account Transfer Fee Iramaint: "Financial Fees"
   Fig Tree: "Food/Dining Restaurants"
   Fu Lam Mum: "Food/Dining Restaurants"
+  Gen Westagte: "Food/Dining Restaurants"
   Ghiggeri Stoneba Sunnyvale: "Services/Other"
   Giorgios: "Food/Dining Restaurants"
   Golden Gate Transit Petaluma: Transportation
   Google Cloud Storage: "Services/Other"
+  Google Google Store: Shopping
   Google Owlet Dream: Shopping
   H K Berry Farms: Groceries
   Happy Hollow Food Be: "Food/Dining Restaurants"
@@ -742,11 +816,14 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Honorio Robles Cupertino: Groceries
   Hook Lsanta Cruz: "Food/Dining Restaurants"
   Inkd Bluestonaustin Tx: "Food/Dining Coffee/Cafes"
+  Inkind Pass: "Food/Dining Restaurants"
   Instalab Instalabcom Ny: Healthcare
   Italian Cornesunnyvale: "Food/Dining Restaurants"
+  Ivisa Com: Travel
   Jl Produce: Groceries
   Kashiwase Farms: Groceries
   Kitty Nomountain View: "Food/Dining Restaurants"
+  La Fabrique Givree Paris: "Food/Dining Coffee/Cafes"
   Leboulanger: "Food/Dining Coffee/Cafes"
   Lonely Mountain Fa: Groceries
   Ls The Billy Jones Wi X: Entertainment
@@ -835,6 +912,7 @@ EXACT_MERCHANT_TO_CATEGORY_MAP:
   Udon Mugmountain View: "Food/Dining Restaurants"
   Uepmr Bao Kmountain View: "Food/Dining Restaurants"
   Uepsoong Soong Restau: "Food/Dining Restaurants"
+  Uscis Elis: "Services/Other"
   Uss Midway Museum: Entertainment
   Vaso Azzurro Ristorant Mountain Viewca: "Food/Dining Restaurants"
   Vcnsantaclar: "Services/Other"
@@ -871,8 +949,10 @@ MERCHANT_TO_CATEGORY_MAP:
   bandito: Groceries
   bbq: "Food/Dining Restaurants"
   beckmanns: "Food/Dining Coffee/Cafes"
+  best buy: Shopping
   bestbuy: Shopping
   bistro: "Food/Dining Restaurants"
+  blueapron: "Meal Delivery"
   bluestone lane: "Food/Dining Coffee/Cafes"
   boba: "Food/Dining Coffee/Cafes"
   bodega: Groceries
@@ -1002,6 +1082,7 @@ MERCHANT_TO_CATEGORY_MAP:
   juice: "Food/Dining Coffee/Cafes"
   kiosk: "Services/Other"
   kirin: "Food/Dining Restaurants"
+  kirin court: "Food/Dining Restaurants"
   kitchen: "Food/Dining Restaurants"
   kong: "Food/Dining Restaurants"
   krispy: "Food/Dining Coffee/Cafes"
@@ -1035,6 +1116,7 @@ MERCHANT_TO_CATEGORY_MAP:
   meters: Transportation
   mexican: "Food/Dining Restaurants"
   michaels: Shopping
+  mifen: "Food/Dining Restaurants"
   mint mobile: Utilities
   mobil: Transportation
   mott: "Food/Dining Restaurants"
@@ -1051,6 +1133,7 @@ MERCHANT_TO_CATEGORY_MAP:
   nurture life: "Meal Delivery"
   oflif: "Services/Other"
   oldnavy: Shopping
+  onemedgoogle: Healthcare
   optometry: Healthcare
   oreilly: Shopping
   pacific: Transportation
@@ -1096,6 +1179,7 @@ MERCHANT_TO_CATEGORY_MAP:
   ryanair: Travel
   safeway: Groceries
   saigon: "Food/Dining Restaurants"
+  sajj: "Food/Dining Restaurants"
   saks: Shopping
   sams club: Groceries
   samsclub: Groceries
@@ -1112,6 +1196,7 @@ MERCHANT_TO_CATEGORY_MAP:
   smog: Transportation
   smoothie: "Food/Dining Coffee/Cafes"
   snack: "Food/Dining Coffee/Cafes"
+  soong soong: "Food/Dining Restaurants"
   southwest: Travel
   spectrum: Utilities
   speed: Transportation
@@ -1136,12 +1221,15 @@ MERCHANT_TO_CATEGORY_MAP:
   taco: "Food/Dining Restaurants"
   tacos: "Food/Dining Restaurants"
   taiwan porridge: "Food/Dining Restaurants"
+  tan cha: "Food/Dining Coffee/Cafes"
+  tancha: "Food/Dining Coffee/Cafes"
   taqueria: "Food/Dining Restaurants"
   target: Shopping
-  taxi: "Services/Other"
+  taxi: Transportation
   tcbmta: Transportation
   tea: "Food/Dining Coffee/Cafes"
   teaspoon: "Food/Dining Coffee/Cafes"
+  temucom: Shopping
   thai: "Food/Dining Restaurants"
   the bunny hive: Education
   the tech interactive: Entertainment

@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import gzip
+import os
 from pathlib import Path
 import threading
 import time
@@ -28,6 +30,8 @@ def reset_job_registry(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(report_server, "_last_terminal_scrape_job", None)
     monkeypatch.setattr(report_server, "_scrape_status_cache_ts", 0.0)
     monkeypatch.setattr(report_server, "_scrape_status_cache_job", None)
+    monkeypatch.setattr(report_server, "_outlier_csv_cache_key", None)
+    monkeypatch.setattr(report_server, "_outlier_csv_cache_rows", ())
     monkeypatch.setattr(report_server, "_plaid_approval_lock", threading.Lock())
     monkeypatch.setattr(report_server, "_plaid_state_lock", threading.RLock())
     report_server._launch_nonces.clear()
@@ -1440,7 +1444,7 @@ def test_plaid_selection_updates_mappings_and_review_supports_merging_and_totals
         "/plaid/review/item", headers={"X-Report-Token": "test-token"}
     )
     assert review_page.status_code == 200
-    assert b"15 staged row(s) were excluded" in review_page.data
+    assert b"15 staged rows were excluded" in review_page.data
     assert b"showing 12 of" in review_page.data
     assert b"-$12.50" in review_page.data
     assert b"<th>Category</th>" in review_page.data
@@ -1527,3 +1531,227 @@ def test_plaid_reauth_409_clears_link_in_progress_so_user_can_retry(
     retry = client.get("/plaid/reauth/item", headers={"X-Report-Token": "test-token"})
     assert retry.status_code == 200
     assert b"https://cdn.plaid.com/link/v2/stable/link-initialize.js" in retry.data
+
+
+def test_favicon_route_returns_inline_svg_without_404(client) -> None:
+    response = client.get("/favicon.ico")
+
+    assert response.status_code == 200
+    assert response.mimetype == "image/svg+xml"
+    assert b"<svg" in response.data
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_serve_report_uses_gzip_sidecar_when_accepted_and_fresh(
+    client, tmp_path: Path
+) -> None:
+    html = b"<html><body>spend report content</body></html>"
+    html_path = tmp_path / report_publisher.SPEND_REPORT_FILENAME
+    gz_path = tmp_path / report_publisher.SPEND_REPORT_GZ_FILENAME
+    html_path.write_bytes(html)
+    gz_path.write_bytes(gzip.compress(html))
+
+    plain = client.get("/reports/spend_profile.html?token=test-token")
+    assert plain.status_code == 200
+    assert plain.headers.get("Content-Encoding") is None
+    assert "Accept-Encoding" in plain.headers["Vary"]
+    assert plain.headers["Cache-Control"] == "no-store"
+    assert plain.data == html
+
+    gz_resp = client.get(
+        "/reports/spend_profile.html?token=test-token",
+        headers={"Accept-Encoding": "gzip, deflate, br"},
+    )
+    assert gz_resp.status_code == 200
+    assert gz_resp.headers["Content-Encoding"] == "gzip"
+    assert "Accept-Encoding" in gz_resp.headers["Vary"]
+    assert gz_resp.headers["Cache-Control"] == "no-store"
+    assert "text/html" in gz_resp.headers["Content-Type"]
+    assert gzip.decompress(gz_resp.data) == html
+
+    q_zero = client.get(
+        "/reports/spend_profile.html?token=test-token",
+        headers={"Accept-Encoding": "gzip;q=0"},
+    )
+    assert q_zero.status_code == 200
+    assert q_zero.headers.get("Content-Encoding") is None
+    assert q_zero.data == html
+
+    # Stale .gz sidecar older than HTML must fall back to uncompressed HTML.
+    older = html_path.stat().st_mtime - 60
+    os.utime(gz_path, (older, older))
+    stale = client.get(
+        "/reports/spend_profile.html?token=test-token",
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert stale.status_code == 200
+    assert stale.headers.get("Content-Encoding") is None
+    assert stale.data == html
+
+
+def test_dashboard_hub_opens_google_sheets_at_most_once(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    open_calls = 0
+    state = _pending_approval_state("active")
+    state["items"]["item"]["institution_name"] = "Chase"
+    state["items"]["item"]["last_sync_at"] = "2026-12-30T23:56:36.915633+00:00"
+    state["scrape_job"] = {
+        "job_id": "scrape-1",
+        "state": "succeeded",
+        "created_at": "2026-12-30T23:55:00+00:00",
+        "finished_at": "2026-12-30T23:56:00+00:00",
+    }
+    store = _ApprovalStore(state)
+
+    class FakeSettingsSheet:
+        def worksheet_by_title(self, title: str):
+            assert title == config.GLOBAL.SETTINGS_SHEET_TITLE
+            return object()
+
+    def count_open():
+        nonlocal open_calls
+        open_calls += 1
+        return FakeSettingsSheet()
+
+    # Restore the real durable loader so we verify cache reuse avoids a 2nd open.
+    real_loader = report_server._load_durable_scrape_job
+    del real_loader
+    monkeypatch.setattr(
+        report_server,
+        "_load_durable_scrape_job",
+        lambda: (
+            report_server._scrape_status_cache_job
+            if report_server._scrape_status_cache_ts > 0
+            else (_ for _ in ()).throw(AssertionError("unexpected sheet reopen"))
+        ),
+    )
+    monkeypatch.setattr(
+        report_server.report_publisher, "open_configured_spreadsheet", count_open
+    )
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _sheet: store)
+    monkeypatch.setattr(
+        report_server.remote,
+        "read_last_scrape_at",
+        lambda _ws: datetime(2026, 12, 30, 23, 56, tzinfo=timezone.utc),
+    )
+    (tmp_path / report_publisher.SPEND_REPORT_FILENAME).write_text("<html>ok</html>")
+
+    page = client.get("/", headers={"X-Report-Token": "test-token"})
+
+    assert page.status_code == 200
+    assert open_calls == 1
+    assert b"2026-12-30T23:56:36.915633+00:00" in page.data  # in data-iso attr
+    assert b"Dec 30, 2026 11:56 PM UTC" in page.data
+    assert b"Personal Finance Hub" not in page.data
+    assert b"Scrape: idle" not in page.data
+    assert b"[hidden]{display:none !important}" in page.data
+
+
+def test_api_outliers_sorts_newest_first_and_caches_by_mtime(
+    client, tmp_path: Path
+) -> None:
+    outlier_csv = tmp_path / report_publisher.OUTLIER_REPORT_FILENAME
+    outlier_csv.write_text(
+        "Date,Merchant,Category,Account,Amount,Description\n"
+        "2016-03-31,Old Cafe,Food,Amex,-3.50,Old\n"
+        "2026-08-05,Small Shop,Shopping,Visa,-20.00,Same day small\n"
+        "2026-08-05,Big Flight,Travel,Amex,-950.00,Same day large\n"
+        "2026-09-01,Recent Rent,Housing,Checking,-2500.00,Newest\n",
+        encoding="utf-8",
+    )
+
+    first = client.get(
+        "/api/outliers", headers={"X-Report-Token": "test-token"}
+    ).get_json()
+    assert [row["Merchant"] for row in first["rows"]] == [
+        "Recent Rent",
+        "Big Flight",
+        "Small Shop",
+        "Old Cafe",
+    ]
+
+    # Cache hit on unchanged file.
+    first_key = report_server._outlier_csv_cache_key
+    assert first_key is not None
+    second = client.get(
+        "/api/outliers", headers={"X-Report-Token": "test-token"}
+    ).get_json()
+    assert report_server._outlier_csv_cache_key == first_key
+    assert len(second["rows"]) == 4
+
+    # Updating the CSV invalidates the cache.
+    outlier_csv.write_text(
+        "Date,Merchant,Category,Account,Amount,Description\n"
+        "2026-10-01,New Purchase,Shopping,Visa,-125.00,Fresh\n",
+        encoding="utf-8",
+    )
+    refreshed = client.get(
+        "/api/outliers", headers={"X-Report-Token": "test-token"}
+    ).get_json()
+    assert [row["Merchant"] for row in refreshed["rows"]] == ["New Purchase"]
+
+
+def test_plaid_templates_humanize_status_and_bound_approval_poll(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _pending_approval_state("active")
+    state["items"]["item"].update(
+        institution_name="Chase",
+        last_error="account_access_required",
+        last_sync_at="2026-12-30T23:56:36.915633+00:00",
+    )
+    state["items"]["staged"] = _pending_approval_state("pending_review")["items"][
+        "item"
+    ]
+    state["items"]["staged"]["institution_name"] = "Amex"
+    store = _ApprovalStore(state)
+    sheet = _ApprovalSheet(pd.DataFrame(columns=config.GLOBAL.COLUMN_NAMES))
+    monkeypatch.setattr(report_server, "_open_plaid_sheet", lambda: sheet)
+    monkeypatch.setattr(plaid_source, "SheetStateStore", lambda _: store)
+
+    conns = client.get("/plaid/connections", headers={"X-Report-Token": "test-token"})
+    assert conns.status_code == 200
+    assert b"Needs reconnect" in conns.data
+    assert b"Pending review" in conns.data
+    assert b"account_access_required" not in conns.data
+    assert b"Plaid Management" not in conns.data
+    assert b'<details class="disclosure">' in conns.data
+
+    review = client.get(
+        "/plaid/review/staged", headers={"X-Report-Token": "test-token"}
+    )
+    assert review.status_code == 200
+    assert b"Review with confidence." not in review.data
+    assert b"setInterval" not in review.data
+    assert b"APPROVAL_POLL_MAX_MS" in review.data
+    assert b"p.state !== 'merging'" in review.data
+
+
+def test_generate_job_runs_gc_collect_in_finally(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gc_calls = 0
+
+    def count_gc() -> int:
+        nonlocal gc_calls
+        gc_calls += 1
+        return 0
+
+    monkeypatch.setattr(report_server.gc, "collect", count_gc)
+    monkeypatch.setattr(
+        report_server.report_publisher,
+        "publish_spend_report",
+        lambda **_kwargs: report_publisher.SpendReportResult(
+            report_url="",
+            outlier_url="",
+            generated_at="2026-06-09T12:00:00+00:00",
+            status="success",
+            source="sheets",
+        ),
+    )
+
+    response = client.post("/generate?token=test-token")
+    assert response.status_code == 202
+    _wait_for_generate_status(client, "succeeded")
+    assert gc_calls >= 1

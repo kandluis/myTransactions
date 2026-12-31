@@ -1,4 +1,6 @@
+import json
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -662,3 +664,198 @@ def test_write_spend_chart_clamps_daily_xaxis_to_data_bounds(
     assert f'"range":["{min_date}","{max_date}"]' in html_text
     assert f'"clipmin":"{min_date}"' in html_text
     assert f'"clipmax":"{max_date}"' in html_text
+
+
+def test_other_audit_includes_services_other_and_default_top_n_keeps_13_categories(
+    category_config: MonkeyPatch,
+) -> None:
+    txns = pd.DataFrame(
+        [
+            {
+                "Date": "2026-06-01",
+                "Merchant": "City Of Mountain View",
+                "Amount": -50.0,
+                "Category": "Services/Other",
+                "Account": "Card",
+                "ID": "o1",
+                "Description": "City Of Mountain View",
+            },
+            {
+                "Date": "2026-06-02",
+                "Merchant": "Mystery Vendor",
+                "Amount": -25.0,
+                "Category": "Uncategorized",
+                "Account": "Card",
+                "ID": "o2",
+                "Description": "Mystery Vendor",
+            },
+            {
+                "Date": "2026-06-03",
+                "Merchant": "Hgstoday",
+                "Amount": -200.0,
+                "Category": "Meal Delivery",
+                "Account": "Card",
+                "ID": "o3",
+                "Description": "Hgstoday",
+            },
+        ]
+    )
+    prepared = generate_spend_charts._prepare_transactions(txns, skip_cleanup=True)
+    other_rows = generate_spend_charts._build_merchant_rows(
+        prepared, only_other=True, limit=50
+    )
+    assert {row["merchant"] for row in other_rows} == {
+        "City Of Mountain View",
+        "Mystery Vendor",
+    }
+    assert generate_spend_charts.DEFAULT_TOP_N_CATEGORIES == 13
+    colors = generate_spend_charts._category_colors(["Meal Delivery", "Other"])
+    assert colors["Other"] == generate_spend_charts.PLOTLY_COLORWAY[-1]
+    assert colors["Meal Delivery"] != colors["Other"]
+
+
+def _extract_embedded_json(html_text: str, script_id: str) -> dict[str, object]:
+    pattern = (
+        rf'<script id="{re.escape(script_id)}" type="application/json">(.*?)</script>'
+    )
+    match = re.search(pattern, html_text, flags=re.DOTALL)
+    assert match is not None, f"Missing embedded JSON script {script_id}"
+    return json.loads(match.group(1))
+
+
+def test_prepare_monthly_heatmap_data_includes_gross_and_capped_modes(
+    category_config: MonkeyPatch,
+) -> None:
+    spend = generate_spend_charts.prepare_spend_data(
+        _outlier_txns(),
+        top_n_categories=None,
+        cap_daily_spend=100.0,
+        skip_cleanup=True,
+    )
+
+    monthly = generate_spend_charts.prepare_monthly_heatmap_data(spend)
+    shopping = monthly[monthly["Category"] == "Shopping"].iloc[0]
+    assert shopping[generate_spend_charts.SPEND_COLUMN] == 1495.0
+    assert shopping[generate_spend_charts.DISPLAY_SPEND_COLUMN] == 95.0
+    assert shopping[generate_spend_charts.GROSS_SPEND_COLUMN] == 1500.0
+    assert shopping[generate_spend_charts.DISPLAY_GROSS_SPEND_COLUMN] == 100.0
+
+    payload = generate_spend_charts._build_heatmap_payload(monthly)
+    assert payload is not None
+    assert payload["months"] == ["2026-01"]
+    shopping_idx = payload["categories"].index("Shopping")
+    assert payload["modes"]["capped_net"][shopping_idx] == [95.0]
+    assert payload["modes"]["raw_net"][shopping_idx] == [1495.0]
+    assert payload["modes"]["capped_gross"][shopping_idx] == [100.0]
+    assert payload["modes"]["raw_gross"][shopping_idx] == [1500.0]
+
+
+def test_build_explorer_payload_includes_daily_merchant_table_and_gross_outliers(
+    category_config: MonkeyPatch,
+) -> None:
+    prepared = generate_spend_charts._prepare_transactions(
+        _outlier_txns(), skip_cleanup=True
+    )
+    spend = generate_spend_charts.prepare_spend_data(
+        prepared,
+        top_n_categories=None,
+        cap_daily_spend=100.0,
+        skip_cleanup=True,
+        apply_category_rules=False,
+    )
+    outliers = generate_spend_charts.build_outlier_report(
+        prepared, spend, cap_daily_spend=100.0
+    )
+
+    payload = generate_spend_charts.build_explorer_payload(
+        spend, txns=prepared, outlier_report=outliers
+    )
+    assert len(payload["outliers"]) == 1
+    assert payload["outliers"][0]["daily_spend"] == 1500.0
+    assert payload["outliers"][0]["daily_gross"] == 1500.0
+    assert payload["outliers"][0]["excess_gross"] == 1400.0
+
+    md = payload["merchant_daily"]
+    assert md["dates"] == ["2026-01-01", "2026-01-03", "2026-01-04"]
+    rows_by_merchant = {
+        md["merchants"][row[1]]: (
+            md["dates"][row[0]],
+            md["categories"][row[2]],
+            row[3],
+            row[4],
+            row[5],
+        )
+        for row in md["rows"]
+    }
+    assert rows_by_merchant["Refunded Store"] == (
+        "2026-01-03",
+        "Shopping",
+        1,
+        -5.0,
+        0.0,
+    )
+    assert rows_by_merchant["Furniture Store"] == (
+        "2026-01-04",
+        "Shopping",
+        1,
+        1500.0,
+        1500.0,
+    )
+
+
+def test_write_spend_chart_embeds_chart_sync_metadata_for_filters(
+    tmp_path: Path, category_config: MonkeyPatch
+) -> None:
+    prepared = generate_spend_charts._prepare_transactions(
+        _outlier_txns(), skip_cleanup=True
+    )
+    spend = generate_spend_charts.prepare_spend_data(
+        prepared,
+        top_n_categories=None,
+        cap_daily_spend=100.0,
+        skip_cleanup=True,
+        apply_category_rules=False,
+    )
+    outliers = generate_spend_charts.build_outlier_report(
+        prepared, spend, cap_daily_spend=100.0
+    )
+
+    full_path = tmp_path / "full.html"
+    generate_spend_charts.write_spend_chart(
+        spend, full_path, window=2, txns=prepared, outlier_report=outliers
+    )
+    full_html = full_path.read_text()
+    sync = _extract_embedded_json(full_html, "spend-chart-sync")
+    assert sync["heatmap_xaxis"] == "xaxis4"
+    assert sync["heatmap_yaxis"] == "yaxis4"
+    assert sync["daily_xaxes"] == ["xaxis", "xaxis2", "xaxis3"]
+    assert sync["mode_keys"] == ["capped_net", "raw_net", "capped_gross", "raw_gross"]
+    assert sync["date_bounds"] == {"min": "2026-01-01", "max": "2026-01-04"}
+    assert isinstance(sync["heatmap"], dict)
+    assert sync["heatmap"]["months"] == ["2026-01"]
+    assert "plotly_relayout" in full_html
+    assert "plotly_restyle" in full_html
+    assert "plotly_buttonclicked" in full_html
+    assert 'id="exp-active-filters"' in full_html
+
+    compact_path = tmp_path / "compact.html"
+    generate_spend_charts.write_spend_chart(
+        spend,
+        compact_path,
+        window=2,
+        include_total_spend=False,
+        include_category_share=False,
+        include_heatmap=True,
+    )
+    compact_sync = _extract_embedded_json(compact_path.read_text(), "spend-chart-sync")
+    assert compact_sync["heatmap_xaxis"] == "xaxis2"
+    assert compact_sync["heatmap_yaxis"] == "yaxis2"
+    assert compact_sync["daily_xaxes"] == ["xaxis"]
+
+    no_hm_path = tmp_path / "no_heatmap.html"
+    generate_spend_charts.write_spend_chart(
+        spend, no_hm_path, window=2, include_heatmap=False
+    )
+    no_hm_sync = _extract_embedded_json(no_hm_path.read_text(), "spend-chart-sync")
+    assert no_hm_sync["heatmap"] is None
+    assert no_hm_sync["heatmap_trace_idx"] is None
